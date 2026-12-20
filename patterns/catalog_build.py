@@ -1,0 +1,150 @@
+"""Compile the local catalog into JSON and a bounded review checklist."""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from crutils import atomic_write_text
+from review_config import INTEGRATED, PATTERNS_DIR, SKILL_CATALOG
+
+SEED = Path(__file__).resolve().parent / "seed" / "CATALOG.md"
+_HEADER = re.compile(r"^###\s+(AP-\d+)\s+·\s+(.+?)\s+\[([^\]]+)\]\s+\[(P[123])\]\s*$", re.M)
+_FIELD_START = re.compile(r"^\*\*(\w+):\*\*\s*(.*)$")
+# Candidates may have an unknown model count.
+_FREQ = re.compile(r"findings=(\d+)\s+projects=(\d+)\s+models=(\d+|\?)(?:\s+fixed=(yes|no))?")
+_SEV_W = {"P1": 3, "P2": 2, "P3": 1}
+
+
+def _parse_fields(body: str) -> dict:
+    fields, cur = {}, None
+    for line in body.splitlines():
+        m = _FIELD_START.match(line)
+        if m:
+            cur = m.group(1).lower()
+            fields[cur] = m.group(2).strip()
+        elif cur and line.strip() and not line.startswith(("###", "## ")):
+            fields[cur] = (fields[cur] + " " + line.strip()).strip()
+    return fields
+
+
+def parse_catalog(md: str) -> list[dict]:
+    heads = list(_HEADER.finditer(md))
+    pats = []
+    for i, h in enumerate(heads):
+        body = md[h.end():heads[i + 1].start()] if i + 1 < len(heads) else md[h.end():]
+        f = _parse_fields(body)
+        fm = _FREQ.search(f.get("freq", ""))
+        freq = {"findings": 0, "projects": 0, "models": 0, "fixed": False}
+        if fm:
+            freq = {"findings": int(fm.group(1)), "projects": int(fm.group(2)),
+                    "models": int(fm.group(3)) if fm.group(3) != "?" else 0,
+                    "fixed": fm.group(4) == "yes"}
+        # Embedded catalogs may predate the explicit status field.
+        default_status = "verified" if INTEGRATED and "status" not in f else "hypothesis"
+        pats.append({
+            "id": h.group(1), "title": h.group(2).strip(),
+            "platforms": [p.strip() for p in h.group(3).split(",") if p.strip()],
+            "severity": h.group(4), "freq": freq,
+            "symptom": f.get("symptom", ""), "detect": f.get("detect", ""),
+            "avoid": f.get("avoid", ""),
+            "status": (f.get("status") or default_status).split()[0].lower(),
+            "counterexample": f.get("counterexample", ""),
+            "examples": [e.strip() for e in f.get("example", "").split(",") if e.strip()],
+            "links": [x.strip() for x in f.get("links", "").split(",") if x.strip()],
+        })
+    return pats
+
+
+def _score(p: dict) -> float:
+    fr = p["freq"]
+    boost = 1.5 if (fr["models"] >= 2 or fr["fixed"]) else 1.0
+    return fr["findings"] * _SEV_W.get(p["severity"], 1) * boost
+
+
+def _trim_detect(det: str, limit: int = 200) -> str:
+    """Prefer cutting at a sentence or word boundary."""
+    if len(det) <= limit:
+        return det
+    window = det[:limit]
+    cut = max(window.rfind("; "), window.rfind(". "))
+    if cut < limit // 2:
+        cut = window.rfind(" ")
+    return (window[:cut].rstrip(" ;.,") if cut > 0 else window.rstrip()) + " …"
+
+
+def to_known_antipatterns(patterns: list[dict], budget: int = 12000) -> str:
+    """Only verified entries can affect future reviews."""
+    head = ("## Recurring patterns\n\n"
+            "Check for evidence before reporting an issue. Skip patterns that do not apply.\n\n")
+    if len(head) >= budget:
+        return ""
+    lines = []
+    verified = [p for p in patterns if p["status"] == "verified"]
+    for p in sorted(verified, key=_score, reverse=True):
+        plats = "/".join(p["platforms"])
+        line = f"- [{p['id']} · {plats}/{p['severity']}] {p['title']} — check for {_trim_detect(p['detect'])}"
+        if p["counterexample"]:
+            line += f" | exception {_trim_detect(p['counterexample'], 160)}"
+        if len(head) + len("\n".join(lines + [line])) + 1 > budget:
+            break
+        lines.append(line)
+    return head + "\n".join(lines) + "\n" if lines else ""
+
+
+def to_portable(patterns: list[dict]) -> list[dict]:
+    """Omit source paths from the optional local export."""
+    return [{k: v for k, v in p.items() if k != "examples"} for p in patterns]
+
+
+def export_skill_catalog(patterns: list[dict], dest: Path | None = None) -> bool:
+    """Only write to a configured, existing directory."""
+    dest = dest if dest is not None else SKILL_CATALOG
+    if dest is None or not dest.parent.is_dir():
+        return False
+    try:
+        atomic_write_text(dest, json.dumps({"patterns": to_portable(patterns)},
+                                           ensure_ascii=False, indent=2))
+    except OSError as exc:
+        print(f"Optional catalog export failed ({exc})", file=sys.stderr)
+        return False
+    return True
+
+
+def initialize_catalog(catalog_md: Path) -> None:
+    if catalog_md.exists():
+        return
+    if INTEGRATED:
+        raise FileNotFoundError(catalog_md)
+    catalog_md.parent.mkdir(parents=True, exist_ok=True)
+    # Never replace a concurrently created user catalog.
+    seed = SEED.read_text(encoding="utf-8")
+    with catalog_md.open("x", encoding="utf-8", newline="\n") as out:
+        out.write(seed)
+
+
+def build(catalog_md: Path, out_dir: Path) -> None:
+    pats = parse_catalog(Path(catalog_md).read_text(encoding="utf-8"))
+    if not pats:
+        raise ValueError("Catalog has no recognizable AP entries")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out_dir / "catalog.json", json.dumps({"patterns": pats}, ensure_ascii=False, indent=2))
+    atomic_write_text(out_dir / "known-antipatterns.md", to_known_antipatterns(pats))
+    export_skill_catalog(pats)
+    print(f"Built {len(pats)} patterns in {out_dir}", file=sys.stderr)
+
+
+def main(argv=None) -> int:
+    argparse.ArgumentParser(description=__doc__).parse_args(argv)
+    catalog = PATTERNS_DIR / "CATALOG.md"
+    initialize_catalog(catalog)
+    build(catalog, PATTERNS_DIR)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,34 @@
+# Local credentials, generated output and per-user configuration
+.env
+.env.*
+.sanitize-patterns*
+patterns/data/
+patterns/known-antipatterns.md
+patterns/CATALOG.md
+patterns/catalog.json
+patterns/CANDIDATES*.md
+*.pem
+*.key
+*.pfx
+*.log
+*.jsonl
+.claude/
+.codex/
+.idea/
+.vscode/
+.tmp/
+.code-review/
+projects.json
+FINDINGS*.md
+IDEAS*.md
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
