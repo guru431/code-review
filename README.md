@@ -1,78 +1,145 @@
-# Code Review
+<p align="center">
+  <img src="docs/icon.svg" alt="" width="72" height="72">
+</p>
 
-Review a Git working tree, check a directory for design issues, or run a queue of projects against a Chat Completions API. The reviewer asks for evidence from the source and records whether the model finished each part. It can turn recurring findings into a checklist for later reviews.
+<h1 align="center">Code Review</h1>
 
-## Preview a review offline
+<p align="center">
+  <strong>AI code review from your terminal.</strong><br>
+  Check Git changes before you commit, compare code with its README or review several repositories in one run.
+</p>
 
-Use Python 3.11 or newer and Git. The CLI uses the Python standard library. Clone this repository, then run the commands from its root. You can also pass the full path to `review.py`.
+<p align="center">
+  <strong>English</strong> · <a href="README.ru.md">Русский</a><br>
+  <a href="#features">Features</a> · <a href="#screenshots">Screenshots</a> ·
+  <a href="#getting-started">Getting started</a> · <a href="#documentation">Documentation</a>
+</p>
+
+[![PowerShell shows the distance filter in trails.py and a P2 finding that points to the strict comparison on line 3](docs/screenshots/review.png)](docs/screenshots/review.png)
+
+*Why did a 5 km walk disappear when the reader chose “up to 5 km”? The filter uses `<` where it needs `<=`. The [Amber Bay gallery](docs/screenshots/README.md) shows the CLI running on a fictional walking guide with simulated model responses.*
+
+## Features
+
+- **Review Git changes.** Preview the files with `--dry-run`. Include local edits, staged changes and eligible untracked files, or compare a branch with its base. The reviewer asks for a source line, the impact and a specific fix for each finding.
+- **Check the whole project.** Compare the implementation with the README and project instructions. The [analysis pass](docs/screenshots/analysis.png) looks at logic, performance, architecture and unmet user needs. It sends each logic finding back to the model with a second prompt to check whether the problem can actually occur.
+- **Track coverage across repositories.** Split large inputs, save progress and deduplicate findings. Resume an interrupted batch or recheck files that changed or lack a complete response.
+- **Reuse lessons from earlier reviews.** Build a [checklist of recurring mistakes](patterns/README.md). For example, the starter catalog asks the reviewer to check whether a failed save can erase the last good copy of a file.
+
+Choose a local or hosted **Chat Completions API**. The CLI uses only the Python standard library and prints JSON for individual reviews and project analyses. You can read the results in a terminal or process them in a script.
+
+## Screenshots
+
+Open any image at full size. The [gallery](docs/screenshots/README.md) includes the PowerShell commands and explains how to read each result.
+
+| **Preview the selected files** | **Recover a finding from a cut-off reply** |
+| --- | --- |
+| [![Git tracks six files. The dry run selects map.js, trails.py and walks.json](docs/screenshots/preview.png)](docs/screenshots/preview.png) | [![A recovered source line alongside exit code 2 and complete set to False](docs/screenshots/partial.png)](docs/screenshots/partial.png) |
+| **Check batch coverage** | **Inspect the starter catalog** |
+| [![One part and three files reviewed, with no incomplete projects](docs/screenshots/batch.png)](docs/screenshots/batch.png) | [![One verified check and one hypothesis in the local catalog](docs/screenshots/patterns.png)](docs/screenshots/patterns.png) |
+
+## Getting started
+
+You need **Python 3.11+** and **Git**. Clone the repository with `git clone https://github.com/guru431/code-review.git`. Run the next two commands from the `code-review` directory. Both work offline without an API key.
 
 ```sh
 python review.py review . --dry-run
 python review.py patterns build
 ```
 
-The first command lists selected files and the character count. The second builds a checklist from two synthetic examples. Both work without a key or a network connection.
+The first command lists the selected files and their total character count. The second builds a local checklist from [two sample entries](patterns/seed/CATALOG.md). Only the verified entry goes into subsequent review prompts.
 
-## Connect a model
+### Connect a model
 
-Set the API root and the model ID in your shell. Set `CODE_REVIEW_API_KEY` through your environment or secret manager if the server requires authentication. For a local server, replace the sample model ID with one it serves.
+Set the API root and a model ID your server accepts. The example uses a local server. Remote servers require HTTPS.
+
+**Bash or Zsh**
 
 ```sh
 export CODE_REVIEW_BASE_URL=http://127.0.0.1:8000/v1
 export CODE_REVIEW_MODEL=local-model
-python review.py review ../demo --dry-run
-python review.py review ../demo
 ```
 
-In PowerShell use `$env:CODE_REVIEW_MODEL = 'local-model'` and the same syntax for the API root. Remote endpoints require HTTPS. The client appends `/chat/completions`, sends non-streaming messages and expects JSON in the assistant's text response. Set `CODE_REVIEW_MAX_TOKENS` if the server needs an explicit output limit.
+**PowerShell**
 
-**Review the file list before sending code.** A review transmits full selected files to the configured server. The client filters sensitive paths and masks common credential formats, but it cannot recognize every secret. Use a trusted endpoint and check your repository's disclosure rules. A configured endpoint can charge for every request, including retries and verification.
+```powershell
+$env:CODE_REVIEW_BASE_URL = 'http://127.0.0.1:8000/v1'
+$env:CODE_REVIEW_MODEL = 'local-model'
+```
 
-## Commands
+If the server needs a key, supply `CODE_REVIEW_API_KEY` through your environment or secret manager. The client appends `/chat/completions` to the API root and expects a non-streaming response with JSON in the assistant's text. Set `CODE_REVIEW_MAX_TOKENS` if the server requires an explicit output limit.
 
-| Command | Scope and output |
+### Run a review
+
+Replace `../amber-bay` with your project path. Start with the preview.
+
+```sh
+python review.py review ../amber-bay --dry-run
+```
+
+**Check the file list before sending code.** The model receives the full contents of selected files, even in diff mode. The scanner skips common credential locations and masks common secret formats, but it can miss sensitive data. Use a trusted endpoint. Reviews, retries and verification requests may incur charges.
+
+```sh
+python review.py review ../amber-bay
+```
+
+| Scope | Command |
 | --- | --- |
-| `python review.py review PATH` | One review. Prints JSON and saves a local diagnostic log. Use `--part 1/3` for one of three file groups. |
-| `python /path/to/review.py review --diff` | Run inside the target repository. Includes staged, unstaged and eligible untracked files. Add a base ref after `--diff` to include branch changes. |
-| `python review.py analyze PATH` | Checks logic, performance, architecture and features. Verifies logic findings in a second request. Prints JSON. |
-| `python review.py --registry projects.json batch` | Reviews projects in registry order. Splits large inputs, records coverage and deduplicates findings. |
-| `python review.py patterns build` | Generates a local checklist from verified catalog entries. See [Recurring patterns](patterns/README.md) for extraction, refresh and promotion. |
+| First of three file groups | `python review.py review ../amber-bay --part 1/3` |
+| Project analysis | `python review.py analyze ../amber-bay` |
+| Continue an interrupted analysis | `python review.py analyze ../amber-bay --resume` |
 
-Directory reviews select tracked source and configuration files in Git repositories. Outside Git the scanner walks the directory. Diff mode reviews current contents of changed files, including local edits. Deleted files have no contents to review. The scanner omits tests, build output and common credential locations. Inspect the selection with `--dry-run`, including in diff mode.
+Directory reviews select tracked source and configuration files in Git repositories. Outside Git, the scanner walks the directory. It skips test directories, build output and common credential files.
 
-A successful review might return the following JSON.
+For **Git changes**, run these commands from inside the target repository. They assume `code-review` is next to it. Omit `main` to review only working tree changes. With `main`, the selection also includes branch changes since the merge base. Deleted files are skipped.
+
+```sh
+python ../code-review/review.py review --diff main --dry-run
+python ../code-review/review.py review --diff main
+```
+
+### Read the result
+
+`review` writes JSON to standard output and diagnostics to standard error. Here is the result behind the first screenshot.
 
 ```json
 {
   "complete": true,
   "parsed": {
-    "summary": "One boundary condition needs attention.",
+    "summary": "The distance filter excludes the upper bound.",
     "findings": [{
-      "file": "stats.py",
-      "lines": "12",
+      "file": "trails.py",
+      "lines": "3",
       "severity": "P2",
       "category": "correctness",
-      "description": "An empty input causes division by zero.",
-      "evidence": "return total / len(values)",
-      "suggestion": "Handle an empty sequence before dividing."
+      "description": "The 5 km filter hides walks of exactly 5 km.",
+      "evidence": "return trail.km < limit_km",
+      "suggestion": "Use <= to include walks at the limit."
     }]
   }
 }
 ```
 
-Verify findings against the cited file. For a manual review, exit code 0 means the response was complete or no files matched. Exit code 2 after a model response means coverage was incomplete, even if some findings were recovered. A nonzero exit also signals command or transport errors. A complete review can still contain findings.
+**`complete` tells you whether the model finished its response.** Check `parsed.findings` for reported issues and verify them against the source. In this example, try a walk of exactly 5 km with the limit set to 5.
 
-## Project analysis and batch runs
+| Result of `review` | What to do |
+| --- | --- |
+| Exit `0`, `complete: true` | Inspect the findings. A complete response can still report bugs. |
+| Exit `0`, no JSON | No files matched. Inspect the selection with `--dry-run`. |
+| Exit `2`, `complete: false` | The reply was incomplete or could not be parsed. Keep any recovered findings and retry with a smaller scope. |
+| Nonzero exit without a result | Read the diagnostic on standard error. Check the arguments, Git ref and API connection. |
 
-Analysis also reads project guidance and local Markdown journals when present. `analyze --resume` reuses completed parts after interruption. `--no-verify` omits the additional verification pass. Use `--write` only when you want to update project findings and ideas, record deduplication history and save architecture notes.
+`analyze` returns `findings` and `complete` at the top level. Use `--no-verify` to skip the extra logic checks. Inconclusive or skipped checks can leave a finding marked `unverified`. If verdicts are pending, rerun with `--resume`.
 
-Keep the registry private. Paths are relative to the registry file unless absolute. This example assumes `projects.json` is in the tool checkout and `demo` is next to it.
+## Review multiple repositories
+
+Save a private `projects.json` next to `review.py`. Relative paths start at the registry file. Add projects in the order you want them reviewed.
 
 ```json
 {
   "projects": {
-    "demo": {
-      "path": "../demo",
+    "amber-bay": {
+      "path": "../amber-bay",
       "review_exclude": ["generated/", "fixtures/*.json"],
       "review_output": "artifact"
     }
@@ -82,19 +149,19 @@ Keep the registry private. Paths are relative to the registry file unless absolu
 
 ```sh
 python review.py --registry projects.json batch
-python review.py --registry projects.json batch --resume
-python review.py --registry projects.json batch --repair
 ```
 
-Use `--resume` for interrupted work and `--repair` to recheck missing or changed content. The batch manifest counts a version of a large file only after all its slices have complete responses. The default `artifact` output keeps results in the state directory. Setting `review_output` to `findings` also updates and archives entries in the target's `FINDINGS.md`. Inspect changes before committing.
+- Use `batch --resume` to continue an interrupted run. Use `batch --repair` to check missing or changed content against saved responses. Keep the same registry and state directory.
+- Read `coverage.complete` in the batch log under `.code-review/logs/`. A large file counts as reviewed only when all fragments of the same version have complete responses. A run capped by `CODE_REVIEW_MAX_PARTS` can exit successfully with work left.
+- For scheduled runs, your scheduler can supply `CODE_REVIEW_USED_WEEKLY_PCT` and `CODE_REVIEW_USED_MONTHLY_PCT` alongside `CODE_REVIEW_MAX_WEEKLY_PCT` and `CODE_REVIEW_MAX_MONTHLY_PCT`. The tool reads these values from the environment and makes no billing API calls.
 
-Use an OS scheduler to run the batch command periodically. Set `CODE_REVIEW_MAX_PARTS` to cap work per run. A scheduler can pass `CODE_REVIEW_USED_WEEKLY_PCT` and `CODE_REVIEW_USED_MONTHLY_PCT` alongside `CODE_REVIEW_MAX_WEEKLY_PCT` and `CODE_REVIEW_MAX_MONTHLY_PCT`. These readings are optional. The tool does not query your provider's billing API.
+## Privacy and local files
 
-## Private state
+Keep **`.code-review/`** private. By default it sits next to `review.py` and holds logs, model responses, checkpoints, deduplication history and the working catalog. Choose a separate location per workspace with `--home PATH` before the command or `CODE_REVIEW_HOME`. The default registry is `projects.json` inside that directory. Override it with `--registry PATH` or `CODE_REVIEW_REGISTRY`.
 
-By default the tool keeps logs, model responses, checkpoints, deduplication data and the working catalog under `.code-review/` alongside `review.py`. Treat them as confidential. For an explicit private location use `--home PATH` before the command or set `CODE_REVIEW_HOME`. Use the same location when resuming. For a registry use `--registry PATH` or `CODE_REVIEW_REGISTRY`. The default is `projects.json` under the state directory.
-
-Use separate state directories for unrelated workspaces. The reviewer can include relevant decisions from local findings and ideas archives in prompts. Pattern mining in standalone mode requires an explicit per-project opt-in. Excluding a project from mining does not disable an explicitly requested review of it.
+- **Prompt context.** Reviews can include earlier decisions from local archives. Analysis also reads project guidance and Markdown journals. The dry run lists source files only.
+- **Project writes.** Batch output defaults to `artifact` in the private directory. Setting `review_output` to `findings` also updates the project's `FINDINGS.md` and can archive entries. Use `analyze --write` to update findings, ideas, architecture notes and deduplication history. Inspect changes before committing.
+- **Pattern extraction.** Each contributing project needs `"allow_patterns": true`. Projects marked `"privacy": "private"` are excluded from extraction. You can still request a review of those projects.
 
 ## Development
 
@@ -104,4 +171,13 @@ python -m pytest -q
 python -m pytest -q -m "not manual" --timeout=300
 ```
 
-Tests use synthetic source files and simulated responses. The full suite includes local Git and filesystem checks. No paid API access is required.
+Tests use synthetic inputs and simulated responses. The full suite includes local Git and filesystem checks. No paid API access is required.
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [Русское описание](README.ru.md) | Full overview and setup in Russian |
+| [Screenshot gallery](docs/screenshots/README.md) | The Amber Bay example and PowerShell commands |
+| [Recurring patterns](patterns/README.md) | Extract findings, inspect candidates and promote verified rules |
+| [Contributor guide](CLAUDE.md) | Test commands and rules for handling private data |
