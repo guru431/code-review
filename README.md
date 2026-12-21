@@ -176,3 +176,7 @@ See the [local check commands](CLAUDE.md#local-checks) to install test dependenc
 | [Recurring patterns](patterns/README.md) | Extract findings, inspect candidates and promote verified rules |
 | [Contributor guide](CLAUDE.md) | Read before editing or testing the code |
 | [Maintainer notes](docs/maintenance.md) | Read when changing shared modules, generated files or publication checks |
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
