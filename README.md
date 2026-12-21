@@ -165,13 +165,7 @@ Keep **`.code-review/`** private. By default it sits next to `review.py` and hol
 
 ## Development
 
-```sh
-python -m pip install -r requirements-dev.txt
-python -m pytest -q
-python -m pytest -q -m "not manual" --timeout=300
-```
-
-Tests use synthetic inputs and simulated responses. The full suite includes local Git and filesystem checks. No paid API access is required.
+See the [local check commands](CLAUDE.md#local-checks) to install test dependencies and run the offline suites with simulated responses. The full suite includes local Git and filesystem checks.
 
 ## Documentation
 
@@ -180,4 +174,5 @@ Tests use synthetic inputs and simulated responses. The full suite includes loca
 | [Русское описание](README.ru.md) | Full overview and setup in Russian |
 | [Screenshot gallery](docs/screenshots/README.md) | The Amber Bay example and PowerShell commands |
 | [Recurring patterns](patterns/README.md) | Extract findings, inspect candidates and promote verified rules |
-| [Contributor guide](CLAUDE.md) | Test commands and rules for handling private data |
+| [Contributor guide](CLAUDE.md) | Read before editing or testing the code |
+| [Maintainer notes](docs/maintenance.md) | Read when changing shared modules, generated files or publication checks |
