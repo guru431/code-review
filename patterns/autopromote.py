@@ -23,7 +23,8 @@ from patterns import extract, promote, store
 from patterns.catalog_build import gate_violations
 from patterns import signatures as sig
 from patterns.catalog_build import build as build_catalog, initialize_catalog, parse_catalog
-from review_config import PATTERNS_DIR, STATE_DIR, REGISTRY, INTEGRATED, llm_call, notify, tr
+from review_config import PATTERNS_DIR, STATE_DIR, REGISTRY, INTEGRATED, llm_call, notify
+from review_inputs import tr
 
 CANDIDATES_MD = PATTERNS_DIR / "CANDIDATES.md"
 CATALOG_MD = PATTERNS_DIR / "CATALOG.md"

@@ -10,7 +10,8 @@ if not __package__:
 
 from crutils import atomic_write_text
 from patterns import store, signatures
-from review_config import INTEGRATED, PATTERNS_DIR, SKILL_CATALOG, tr
+from review_config import INTEGRATED, PATTERNS_DIR, SKILL_CATALOG
+from review_inputs import tr
 
 SEED = Path(__file__).resolve().parent / "seed" / "CATALOG.md"
 _HEADER = re.compile(r"^###\s+(AP-\d+)\s+·\s+(.+?)\s+\[([^\]]+)\]\s+\[(P[123])\]\s*$", re.M)

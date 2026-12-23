@@ -25,6 +25,7 @@ from panalysis.filters import apply_antinoise_filter
 from panalysis.routing import (append_analysis_findings_md, append_ideas_md,
                                write_architecture_audit)
 from review_config import INTEGRATED, REGISTRY, STATE_DIR, WIKI_PROJECTS
+from review_inputs import read_projects, strict_json
 from runstate import partition_sig
 
 crm = import_module("code-review-multi")
@@ -44,7 +45,7 @@ def load_run_state(name: str, sig: str, count=None) -> dict | None:
     """Only reuse checkpoints matching the current file set and partition size."""
     p = _run_path(name)
     try:
-        data = config.strict_json(p.read_text(encoding="utf-8"))
+        data = strict_json(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("sig") != sig:
@@ -86,7 +87,7 @@ def clear_run_state(name: str) -> None:
 
 
 def _target(target: str) -> tuple[str, Path, dict]:
-    projects = config.read_projects(REGISTRY, optional=True)
+    projects = read_projects(REGISTRY, optional=True)
     roots = {n: (REGISTRY.parent / m["path"].replace("\\", "/")).resolve()
              for n, m in projects.items()}
     local = Path(target).expanduser()

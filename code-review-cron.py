@@ -16,6 +16,7 @@ from pathlib import Path
 
 import coverage_manifest
 import review_config as config
+from review_inputs import read_projects, strict_json
 import runstate
 from source_chunks import source_path
 from crutils import (MAX_CHARS_PER_PART, PARTITION_THRESHOLD, FindingsLockTimeout,
@@ -803,7 +804,7 @@ def repair_baseline(state: dict) -> dict:
                     break
                 if filename not in proofs:
                     try:
-                        raw = config.strict_json((RAW_DIR / filename).read_text(encoding="utf-8"))
+                        raw = strict_json((RAW_DIR / filename).read_text(encoding="utf-8"))
                         proofs[filename] = complete_raw_proof(raw)
                     except (OSError, ValueError):
                         proofs[filename] = None
@@ -855,7 +856,7 @@ def valid_part(ref, name, root_hash, output):
     if not isinstance(filename, str) or Path(filename).name != filename:
         return False
     try:
-        raw = config.strict_json((RAW_DIR / filename).read_text(encoding="utf-8"))
+        raw = strict_json((RAW_DIR / filename).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return (complete_raw_proof(raw) is not None and raw.get("project") == name
@@ -865,7 +866,7 @@ def valid_part(ref, name, root_hash, output):
 
 def load_review_projects() -> dict | None:
     try:
-        projects = config.read_projects(REGISTRY)
+        projects = read_projects(REGISTRY)
         if not isinstance(projects, dict) or not projects:
             raise ValueError("expected a nonempty projects object")
         filenames = set()

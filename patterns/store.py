@@ -4,7 +4,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from crutils import atomic_write_text
-from review_config import _state_rmw_lock, strict_json
+from review_config import _state_rmw_lock
+from review_inputs import strict_json
 
 
 @contextmanager

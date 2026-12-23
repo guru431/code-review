@@ -9,6 +9,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from review_inputs import git_env, read_projects, strict_json, tr
+
 INTEGRATED = False
 PROJECTS_ROOT = Path.cwd()
 HOME = Path(os.environ.get("CODE_REVIEW_HOME") or Path(__file__).resolve().parent / ".code-review").expanduser().resolve()
@@ -26,10 +28,6 @@ GATEWAY_BASE_URL = os.environ.get("CODE_REVIEW_BASE_URL", "").strip().rstrip("/"
 EXTRA_EXCLUDES = set()
 LOCK_ENV = "CODE_REVIEW_FINDINGS_LOCK"
 ru = False
-
-
-def tr(english, russian):
-    return russian if ru else english
 
 
 def diagnostic(message):
@@ -95,63 +93,9 @@ def notify(message: str) -> bool:
     return True
 
 
-def strict_json(text):
-    """Reject ambiguous objects and non-JSON numbers before conversion to dict."""
-    def unique(pairs):
-        obj = {}
-        for key, value in pairs:
-            if key in obj:
-                raise ValueError(f"Duplicate JSON key: {key!r}")
-            obj[key] = value
-        return obj
-
-    def invalid(_):
-        raise ValueError("Non-finite JSON number")
-
-    obj = json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
-    json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    return obj
-
-
-def read_projects(path=None, *, optional=False):
-    path = path or REGISTRY
-    try:
-        data = strict_json(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        if optional and not os.getenv("CODE_REVIEW_REGISTRY") and not INTEGRATED:
-            return {}
-        raise
-    projects = data.get("projects") if isinstance(data, dict) else None
-    if not isinstance(projects, dict):
-        raise ValueError("Registry requires a projects object")
-    for name, meta in projects.items():
-        if not name.strip() or not isinstance(meta, dict):
-            raise ValueError(f"Invalid registry entry: {name!r}")
-        if not isinstance(meta.get("path"), str) or not meta["path"].strip():
-            raise ValueError(f"Missing path for {name}")
-        for key in ("analysis_sunset", "allow_patterns"):
-            if key in meta and type(meta[key]) is not bool:
-                raise ValueError(f"{name}.{key} requires a boolean")
-        rules = meta.get("review_exclude", [])
-        if not isinstance(rules, list) or any(
-                not isinstance(r, str) or not r.strip("/\\ ").strip()
-                or Path(r).drive or ".." in r.replace("\\", "/").split("/") for r in rules):
-            raise ValueError(f"{name}.review_exclude requires a list of relative paths")
-        if meta.get("review_output", "artifact") not in ("artifact", "findings"):
-            raise ValueError(f"Invalid review_output for {name}")
-    return projects
-
-
 def knowledge_allowed(project: str) -> bool:
     meta = read_projects().get(project, {})
     return meta.get("allow_patterns") is True and meta.get("privacy") != "private"
-
-
-def git_env():
-    return {k: v for k, v in os.environ.items()
-            if k.upper() not in {"GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
-                                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                                 "GIT_PREFIX", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES"}}
 
 
 def extract_first_json_object(text: str) -> str | None:

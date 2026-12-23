@@ -18,6 +18,7 @@ _TMP_SEQ = itertools.count()
 _REPLACE_ATTEMPTS = 5
 _REPLACE_PAUSE_S = 0.3
 
+from review_inputs import strict_json
 from review_config import (LOCK_ENV, REGISTRY, STATE_DIR, _state_rmw_lock,
                            findings_header, ideas_header)
 
@@ -109,7 +110,6 @@ def _redact(match):
 
 def safe_response(content):
     """Only store a raw reply when the nested values can be redacted structurally."""
-    from review_config import strict_json
     if not isinstance(content, str):
         return None
     try:
@@ -388,7 +388,6 @@ def upsert_finding(path: Path, project: str, title: str, priority: str,
 def load_seen(path: Path, *, strict: bool = False) -> dict:
     """Прочитать seen-стор. В строгом режиме разрешено только отсутствие файла."""
     try:
-        from review_config import strict_json
         data = strict_json(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"Expected a JSON object in {path}")

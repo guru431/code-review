@@ -146,10 +146,14 @@ def cli(tmp_path):
     project = tmp_path / "demo"
     project.mkdir()
     (project / "a.py").write_text("x = 1", encoding="utf-8")
+    subprocess.run(["git", "-C", str(project), "init", "-q"], env=config.git_env(),
+                   capture_output=True, check=True, timeout=10)
     reg = tmp_path / "registry.json"
     reg.write_text(json.dumps({"projects": {"demo": {"path": "demo", "review_output": "findings"}}}), encoding="utf-8")
     env = dict(os.environ, CODE_REVIEW_HOME=str(tmp_path / "private"), CODE_REVIEW_REGISTRY=str(reg))
     def run(*args, rc=0, plain=False):
+        subprocess.run(["git", "-C", str(project), "add", "--all"], env=config.git_env(),
+                       capture_output=True, check=True, timeout=10)
         result = subprocess.run([sys.executable, "-c", RUN, str(CLI.parent), str(CLI), *args],
                                 capture_output=True, encoding="utf-8", cwd=project, timeout=15, env=env)
         assert result.returncode == rc, (result.stderr, result.stdout)

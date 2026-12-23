@@ -1,7 +1,7 @@
 """Resumable batch state. Callers supply timestamps for deterministic scheduling."""
 import hashlib
 import uuid
-from review_config import strict_json
+from review_inputs import strict_json
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path

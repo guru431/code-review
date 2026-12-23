@@ -3,7 +3,6 @@
 import argparse
 import posixpath
 from importlib import import_module
-import review_config as config
 import json
 import re
 import subprocess
@@ -20,6 +19,7 @@ from crutils import (atomic_write_text, finding_hash, mask_secrets, mask_structu
                      project_root_hash)
 from review_config import (FEEDBACK_DIR, INTEGRATED, PATTERNS_DIR, PROJECTS_ROOT,
                            REGISTRY as PROJECT_REGISTRY, STATE_DIR, WIKI_PROJECTS, knowledge_allowed)
+from review_inputs import git_env, read_projects, strict_json, tr
 
 LOGS_DIR = STATE_DIR / "logs"
 DATA_DIR = PATTERNS_DIR / "data"
@@ -29,7 +29,7 @@ _DATE_IN_NAME = re.compile(r"_(\d{4}-\d{2}-\d{2})(?:_p\d+of\d+)?(?:_[a-f0-9]{12,
 
 @lru_cache(maxsize=2)
 def _snapshot(path, stamp):
-    meta = config.read_projects(path, optional=True)
+    meta = read_projects(path, optional=True)
     roots = {n: (path.parent / m["path"].replace("\\", "/")).resolve() for n, m in meta.items()}
     return meta, roots
 
@@ -156,7 +156,7 @@ def _alias_from_cron_name(name: str, project: str) -> str:
 def parse_log(path: Path, *, roots: dict[str, str] | None = None) -> list[dict]:
     path = Path(path)
     try:
-        data = config.strict_json(path.read_text(encoding="utf-8"))
+        data = strict_json(path.read_text(encoding="utf-8"))
     except (ValueError, OSError):
         return []
     if not isinstance(data, dict):
@@ -299,7 +299,7 @@ def build_fixed_corpus(since_days=180) -> list[dict]:
                                 "--format=commit %H", "-p", "--no-ext-diff",
                                 "--no-textconv", "--", "FINDINGS.md", "FINDINGS-archive.md"],
                                capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=90, env=config.git_env())
+                               errors="replace", timeout=90, env=git_env())
         except (OSError, subprocess.SubprocessError):
             continue
         if r.returncode:
@@ -361,11 +361,11 @@ def write_dataset(findings, fixed, stats, data_dir: Path) -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="review.py patterns extract",
-        description=config.tr("Collect eligible logs and Git evidence locally. Writes a private dataset.",
+        description=tr("Collect eligible logs and Git evidence locally. Writes a private dataset.",
                               "Локальный сбор разрешённых замечаний и истории Git. Записывает закрытый набор данных."))
-    ap.add_argument("--since", type=int, default=60, help=config.tr("Look back N days (default: 60)", "Период в днях (по умолчанию 60)"))
+    ap.add_argument("--since", type=int, default=60, help=tr("Look back N days (default: 60)", "Период в днях (по умолчанию 60)"))
     args = ap.parse_args(argv)
-    config.read_projects(PROJECT_REGISTRY)
+    read_projects(PROJECT_REGISTRY)
     findings = [f for f in collect(LOGS_DIR, args.since, for_mining=True) if allowed(f["project"])]
     fixed = build_fixed_corpus(args.since)
     stats = build_stats(findings)

@@ -14,7 +14,8 @@ if not __package__:
 from crutils import finding_hash, atomic_write_text, mask_secrets
 from patterns import extract, store
 from patterns import signatures as sig
-from review_config import INTEGRATED, PATTERNS_DIR, STATE_DIR, llm_call, notify, tr
+from review_config import INTEGRATED, PATTERNS_DIR, STATE_DIR, llm_call, notify
+from review_inputs import tr
 
 NEW_THRESHOLD = 5
 CANDIDATES_MD = PATTERNS_DIR / "CANDIDATES.md"

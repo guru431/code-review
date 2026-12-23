@@ -8,6 +8,7 @@ from importlib import import_module
 
 from panalysis.prompts import SYSTEM_PROMPT_ANALYSIS, build_analysis_user_message, fenced
 from review_config import INTEGRATED, MODEL
+from review_inputs import strict_json
 
 crm = import_module("code-review-multi")
 VERIFY_SYSTEM = (
@@ -32,7 +33,7 @@ class IncompleteAnalysis(ValueError):
 def _load_complete_json(content: str):
     text = content.strip()
     fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
-    return config.strict_json(fenced.group(1) if fenced else text)
+    return strict_json(fenced.group(1) if fenced else text)
 
 
 def _complete_response(content: str, finish_reason) -> dict:

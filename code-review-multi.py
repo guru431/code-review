@@ -21,6 +21,7 @@ from pathlib import Path
 from crutils import mask_secrets, mask_structure, project_root_hash
 
 import review_config as config
+from review_inputs import git_env, read_projects, strict_json
 from review_config import (GATEWAY_BASE_URL, MODELS, REGISTRY, WIKI_PROJECTS,
                            load_key, mask_outbound)
 
@@ -87,7 +88,7 @@ _MASK_CHARS = frozenset("*?[")
 @functools.lru_cache(maxsize=8)
 def _exclusions(registry, stamp):
     out = []
-    for meta in config.read_projects(registry, optional=True).values():
+    for meta in read_projects(registry, optional=True).values():
         root = (registry.parent / meta["path"].replace("\\", "/")).resolve()
         for rule in meta.get("review_exclude", []):
             base = glob.escape(os.path.normcase(str(root)))
@@ -226,7 +227,7 @@ def _git_tracked_paths(target: Path) -> list[Path] | None:
     try:
         r = subprocess.run(
             ["git", *(["-c", "safe.directory=*"] if config.INTEGRATED else []), "-C", str(target), "ls-files", "-z"],
-            capture_output=True, encoding="utf-8", errors="strict", timeout=120, env=config.git_env(),
+            capture_output=True, encoding="utf-8", errors="strict", timeout=120, env=git_env(),
         )
         err = r.stderr.strip()
     except UnicodeDecodeError as e:
@@ -341,7 +342,7 @@ def collect_diff_files(base_ref: str | None = None, *, staged=False, directory=N
                 ["git", *args],
                 # Не подменять байты имён U+FFFD: такой путь исчезает из ревью.
                 capture_output=True, text=True, cwd=str(cwd), encoding="utf-8",
-                errors="strict", env=config.git_env(),
+                errors="strict", env=git_env(),
                 # Как у _git_tracked_paths: зависший git (lock-файл индекса,
                 # сетевая ФС) иначе подвешивал diff-прогон бессрочно и молча.
                 timeout=120,
@@ -412,7 +413,7 @@ def collect_diff_files(base_ref: str | None = None, *, staged=False, directory=N
         bodies = []
         if rel in cached and rel in index:
             raw = subprocess.run(["git", "cat-file", "blob", index[rel]], cwd=repo_root,
-                                 capture_output=True, check=True, timeout=120, env=config.git_env()).stdout
+                                 capture_output=True, check=True, timeout=120, env=git_env()).stdout
             if _passes_filter(p, root=repo_root, blob=raw):
                 bodies.append(("index", _decode(raw)))
         if rel in working and _passes_filter(p, root=repo_root):
@@ -891,7 +892,7 @@ def call_gateway(spec: dict, system: str, user: str,
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
-            return {"elapsed_s": round(time.time() - t0, 2), "response": config.strict_json(raw)}
+            return {"elapsed_s": round(time.time() - t0, 2), "response": strict_json(raw)}
         except urllib.error.HTTPError as e:
             hdrs = {k.lower(): v for k, v in dict(e.headers or {}).items()}
             if e.code in RATE_LIMIT_CODES:
@@ -1008,10 +1009,10 @@ def _salvage_findings(s: str) -> list[dict]:
                 if depth == 0 and obj_start is not None:
                     chunk = s[obj_start : i + 1]
                     try:
-                        out.append(config.strict_json(chunk))
+                        out.append(strict_json(chunk))
                     except ValueError:
                         try:
-                            out.append(config.strict_json(_strip_trailing_commas(
+                            out.append(strict_json(_strip_trailing_commas(
                                 _sanitize_invalid_json_escapes(chunk))))
                         except ValueError:
                             pass
@@ -1057,12 +1058,12 @@ def parse_findings(content: str | None, *, validate_review=False, files=None):
         text = fence[1].strip()
     partial = False
     try:
-        data = config.strict_json(text)
+        data = strict_json(text)
     except ValueError:
         partial = True
         text = re.sub(r"^```(?:json)?\s*", "", text)
         try:
-            data = config.strict_json(_strip_trailing_commas(_sanitize_invalid_json_escapes(text)))
+            data = strict_json(_strip_trailing_commas(_sanitize_invalid_json_escapes(text)))
         except ValueError:
             starts = [m.start() for m in re.finditer(r'(?<!\\)"findings"\s*:\s*\[', text)]
             if not starts or text.startswith("["):
