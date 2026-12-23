@@ -71,19 +71,12 @@ _ESCAPED_QUOTE_PAYLOAD = {
 }
 
 
-def test_old_approach_corrupts_escaped_quotes():
-    # Фиксируем ПРИЧИНУ. Если паттерны когда-нибудь станут безопасными, тест
-    # упадёт и напомнит пересмотреть необходимость mask_structure.
-    broken = cru.mask_secrets(json.dumps(_ESCAPED_QUOTE_PAYLOAD, ensure_ascii=False, indent=2))
-    try:
-        json.loads(broken)
-        assert False, "ожидалось повреждение JSON старым подходом"
-    except json.JSONDecodeError:
-        pass
+def test_environment_lookup_is_code():
+    text = json.dumps(_ESCAPED_QUOTE_PAYLOAD)
+    assert json.loads(cru.mask_secrets(text)) == _ESCAPED_QUOTE_PAYLOAD
 
 
 def test_new_approach_survives_escaped_quotes():
     text = json.dumps(cru.mask_structure(_ESCAPED_QUOTE_PAYLOAD), ensure_ascii=False, indent=2)
     back = json.loads(text)                       # не должно бросить
-    assert "REDACTED" in back["raw_content"]      # маскировка всё ещё работает
-    assert "CLAUDE_AGENT_TOKEN" in back["raw_content"]  # имя ключа сохраняется
+    assert back["raw_content"] is None  # free-form diagnostics are never stored as raw JSON

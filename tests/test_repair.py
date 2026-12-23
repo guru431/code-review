@@ -237,7 +237,7 @@ def test_redacted_diagnostic_json_does_not_erase_a_complete_response_proof(tmp_p
     raw_path = next(tmp_path.glob("demo_2026-11-15_p1of1_*.json"))
     raw = json.loads(raw_path.read_text(encoding="utf-8"))
     reparsed = cr.crm.parse_findings(raw["raw_content"])
-    assert reparsed is None or reparsed.get("_partial")  # redaction damaged nested JSON only
+    assert reparsed["findings"] == json.loads(wire)["findings"]  # executable lookup preserved
     assert raw["partial"] is False and len(raw["parsed"]["findings"]) == 1
     assert "demo/a.py" in cr.repair_baseline(state)["demo"]
     raw["partial"] = True
@@ -259,7 +259,7 @@ def test_mixed_answer_keeps_valid_findings_but_proves_no_coverage(monkeypatch):
     monkeypatch.setattr(cr.crm, "call_gateway", lambda *args: {
         "response": {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}})
     result = cr.review_part("demo", [("demo/a.py", "x")], "sys")
-    assert result["partial"] and result["findings"] == [valid]
+    assert result["partial"] and result["findings"] == [dict(valid, verification="unverified", reason="missing_evidence")]
 
 
 @pytest.mark.parametrize("names", [

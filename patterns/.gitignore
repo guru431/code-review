@@ -3,4 +3,7 @@
 /CANDIDATES*.md
 /catalog.json
 /known-antipatterns.md
+/.pending.json
+/.catalog.lock
+/inactive.json
 *.tmp

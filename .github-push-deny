@@ -1,4 +1,5 @@
 # Runtime files, review evidence and local configuration stay out of releases.
 (^|/)(\.code-review|\.tmp|\.claude|\.codex|logs|state|_oneoff|_3review|secrets|credentials)(/|$)
 (^|/)(\.env(\..*)?|projects\.json|project-registry\.json|.*\.(pem|key|pfx|log|jsonl))$
-^patterns/(data/|CATALOG\.md$|CANDIDATES.*\.md$|catalog\.json$|known-antipatterns\.md$)
+(^|/)patterns/(data/|CATALOG\.md$|CANDIDATES.*\.md$|catalog\.json$|known-antipatterns\.md$|inactive\.json$|\.pending\.json$)
+(^|/)(\.code-review-(run|seen|cursor).*\.json|\.project-analysis-(seen|run).*\.json|runs/[0-9a-f]{32}\.json|previews/[0-9a-f]{64}\.json|wiki/.*/architecture-audit-.*\.md)$

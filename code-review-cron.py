@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run a resumable batch review in registry order."""
 import argparse
+import uuid
+import hashlib
 import json
 import os
 import re
@@ -103,7 +105,7 @@ SUPPRESS_PATTERNS = [
 INFRA_ERROR_RE = re.compile(
     r"\b(?:URLError|TimeoutError|ConnectionError|ConnectionResetError|"
     r"ConnectionRefusedError|ConnectionAbortedError|RemoteDisconnected|"
-    r"IncompleteRead)\b|HTTP (?:Error )?50[234]\b|WinError 10061|Connection refused")
+    r"IncompleteRead)\b|HTTP (?:Error )?50[0234]\b|WinError 10061|Connection refused")
 
 
 def is_infra_error(err: str) -> bool:
@@ -120,12 +122,21 @@ def is_auth_error(err: str) -> bool:
 def suppress_false_positives(findings: list) -> list:
     out = []
     for f in findings:
-        haystack = f"{f.get('description', '')} {f.get('suggestion', '')}"
+        f["original_severity"] = f.get("severity")
+        haystack = f.get("evidence", "")
+        if f.get("category", "").lower() not in ("security", "secrets", "credentials"):
+            out.append(f)
+            continue
         action = None
         for pat, act in SUPPRESS_PATTERNS:
+            if (act == "downgrade" and not re.search(
+                    r"\b(ip|address|host|адрес\w*)\b", f.get("description", ""), re.I)):
+                continue
             if pat.search(haystack):
                 action = act
                 break
+        if action:
+            f.setdefault("_suppress", []).append(action)
         if action == "skip":
             continue
         if action == "downgrade" and f.get("severity") == "P1":
@@ -144,7 +155,7 @@ def call_llm(user_msg: str, system: str) -> tuple[dict, str]:
         raise RuntimeError(f"Unknown channel: {spec['channel']}")
     result = crm.call_gateway(spec, system, user_msg)
     content = result["response"]["choices"][0]["message"].get("content", "") or ""
-    return result, content
+    return result, content if isinstance(content, str) else ""
 
 
 UNANSWERED_TAIL_CHARS = 2000
@@ -154,12 +165,14 @@ def review_part(label: str, files: list, system: str) -> dict:
     user_msg = crm.build_user_message(files, project_label=label)
     try:
         result, content = call_llm(user_msg, system)
-    except crm.RateLimited:
+    except (crm.RateLimited, crm.RunDeadlinePassed, crm.RequestLimit):
         raise
+    except (KeyError, IndexError, AttributeError, TypeError):
+        return {"error": "UnansweredPart: invalid response envelope", "unanswered": True}
     except Exception as e:
         return {"error": mask_secrets(f"{type(e).__name__}: {e}")}
     finish_reason = result["response"]["choices"][0].get("finish_reason")
-    parsed = crm.parse_findings(content, validate_review=True)
+    parsed = crm.parse_findings(content, validate_review=True, files=files)
     if parsed is None or not isinstance(parsed.get("findings"), list):
         what = "empty response" if not content.strip() else "unparseable response"
         message = result["response"]["choices"][0]["message"]
@@ -167,8 +180,8 @@ def review_part(label: str, files: list, system: str) -> dict:
         return {"error": f"UnansweredPart: {what}, finish_reason={finish_reason}",
                 "unanswered": True, "finish_reason": finish_reason,
                 "usage": result["response"].get("usage", {}),
-                "reasoning_tail": str(reasoning)[-UNANSWERED_TAIL_CHARS:],
-                "content_tail": content[-UNANSWERED_TAIL_CHARS:]}
+                "reasoning_tail": mask_secrets(str(reasoning))[-UNANSWERED_TAIL_CHARS:],
+                "content_tail": f"{len(content)} chars"}
     return {
         "elapsed_s": result.get("elapsed_s"),
         "provider": "gateway",
@@ -201,15 +214,16 @@ def persist_part(project_dir: Path, name: str, findings: list, seen: dict,
              "P1": 0, "P2": 0, "P3": 0}
     for f in findings:
         normalize_severity(f)
-    kept = suppress_false_positives(findings)
+    kept = suppress_false_positives([f for f in findings if f.get("verification") != "unverified"])
     delta["after_suppress"] = len(kept)
     # Existing integrations use a shared key space for cross-tool deduplication.
-    scope = None if config.INTEGRATED else name
+    scope = None if config.INTEGRATED else f"{name}:{project_root_hash(project_dir)}:{output}"
     new_findings = filter_seen(kept, seen, now=time.time(), project=scope)
     if not new_findings:
         return delta
     if output == "artifact":
         existing = existing_finding_hashes(project_dir / "FINDINGS.md")
+        existing.update(existing_finding_hashes(project_dir / "FINDINGS-archive.md", include_closed=True))
         written = [x for x in new_findings if finding_hash(x) not in existing]
     else:
         written = append_findings_md(project_dir, name, new_findings)
@@ -218,6 +232,7 @@ def persist_part(project_dir: Path, name: str, findings: list, seen: dict,
         return delta
     now = time.time()
     for f in written:
+        f["delivered"] = True
         h = finding_hash(f)
         key = f"{scope}:{h}" if scope is not None else h
         seen[key] = {"ts": now, "project": name, "file": mask_secrets(f.get("file")),
@@ -226,8 +241,17 @@ def persist_part(project_dir: Path, name: str, findings: list, seen: dict,
         delta[sev] = delta.get(sev, 0) + 1
     delta["new"] = len(written)
     if save:
-        save_seen(SEEN_PATH, seen, SEEN_TTL_DAYS)
+        merge_seen(seen)
     return delta
+
+
+def merge_seen(seen):
+    with config._state_rmw_lock(SEEN_PATH, required=True):
+        current = load_seen(SEEN_PATH, strict=True)
+        for key, entry in seen.items():
+            if entry.get("ts", 0) >= current.get(key, {}).get("ts", 0):
+                current[key] = entry
+        save_seen(SEEN_PATH, current, SEEN_TTL_DAYS)
 
 
 def checkpoint(state: dict) -> None:
@@ -239,13 +263,26 @@ def checkpoint(state: dict) -> None:
 
 def review_project(name: str, path: Path, seen: dict, state: dict,
                    output: str = DEFAULT_OUTPUT) -> dict:
-    files = crm.collect_files(path)
+    session = getattr(config, "session", None)
+    files = session.sources.get(name) if session and name in session.sources else crm.collect_files(path)
+    root_hash = project_root_hash(path)
     if not files:
+        if session and session.planning:
+            session.prepare(name, path, files, [], [], output)
+        state["projects"].pop(name, None)
         return {"skipped": True, "reason": "no production files"}
     previous = state["projects"].get(name, {})
+    if previous.get("project_root_hash") != root_hash or previous.get("review_output") != output:
+        previous = {}
+        state["projects"].pop(name, None)
     limit = previous.get("retry_max_chars", previous.get("max_chars", state.get("max_chars", MAX_CHARS)))
+    limit = getattr(config, "part_size", None) or limit
     sig = runstate.partition_sig(files, limit)
     carried = {}
+    if previous.get("sig") == sig and previous.get("carried_files"):
+        trusted = repair_baseline({"projects": {name: previous}})[name]
+        if not set(previous["carried_files"]).issubset(trusted):
+            previous["sig"] = None
     if previous.get("sig") == sig:
         pending_names = set(previous.get("pending_files", [rel for rel, _ in files]))
         pending = [(rel, text) for rel, text in files if rel in pending_names]
@@ -253,9 +290,11 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
         if state.get("repair"):
             baseline = state.get("repair_baseline", {}).get(name, {})
             if previous:
-                baseline = {**baseline, **coverage_manifest.project_manifest(previous)["files"]}
+                baseline = {**baseline, **repair_baseline({"projects": {name: previous}})[name]}
             carried = {rel: baseline[rel] for rel, text in files
                        if rel in baseline
+                       and baseline[rel].get("project_root_hash") == root_hash
+                       and baseline[rel].get("review_output") == output
                        and baseline[rel]["sha256"] == coverage_manifest.file_digest(text)}
         pending = [(rel, text) for rel, text in files if rel not in carried]
     total_chars = sum(len(c) for _, c in pending)
@@ -270,38 +309,58 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
     if previous.get("sig") != sig:
         entry["pending_files"] = [rel for rel, _ in pending]
         entry["carried_files"] = carried
-        if state.get("repair") and previous.get("stats"):
+        if previous.get("stats"):
             entry["stats"] = dict(previous["stats"])
+    entry["project_root_hash"] = root_hash
+    entry["planned"] = {str(i): [r for r, _ in part] for i, part in enumerate(partitions, 1)}
     entry["max_chars"] = limit
     coverage_manifest.start_project(entry, len(files))
     entry["review_output"] = output
-    done_parts = set(entry["done_parts"])
-    if len(done_parts) >= n_parts:
+    records = entry["coverage"]["parts"]
+    done_parts = set()
+    for i in entry["done_parts"]:
+        ref = records.get(str(i), {})
+        if (1 <= i <= n_parts and ref.get("review_input") ==
+                coverage_manifest.part_input(plan_sig, i, n_parts, partitions[i-1])
+                and valid_part(ref, name, root_hash, output)):
+            done_parts.add(i)
+        else:
+            records.pop(str(i), None)
+    entry["done_parts"] = sorted(done_parts)
+    if session and session.planning:
+        messages = [(crm.effective_system_prompt(path, name, [source_path(r) for r, _ in part]),
+                     crm.build_user_message(part)) for i, part in enumerate(partitions, 1) if i not in done_parts]
+        session.prepare(name, path, files, messages, [], output)
+        return {}
+    if len(done_parts) == n_parts:
         return {"resumed": True, "parts": n_parts, **entry["stats"]}
-    if not done_parts:
-        # Journal cleanup runs once on first entry and never for artifact-only reviews.
-        removed = cleanup_findings_md(path) if output != "artifact" else 0
-        if removed:
-            print(f"[{name}] cleanup_findings_md removed {removed} entries", file=sys.stderr)
-    else:
-        first = min(set(range(1, n_parts + 1)) - done_parts)
-        print(f"[{name}] resume: {name} from part {first}/{n_parts}", file=sys.stderr)
-
-    safe_name = name.replace("/", "_").replace("\\", "_")
-    origin = {} if config.INTEGRATED else {"project_root_hash": project_root_hash(path)}
+    safe_name = name.replace("/", "_").replace("\\", "_").encode("utf-8")[:32].decode("utf-8", "ignore")
+    origin = {"project_root_hash": root_hash, "run_id": state.get("run_id")}
+    cleanup = not done_parts and output != "artifact" and not getattr(config, "plan", False)
     unanswered = []
 
     for part_n, part_files in enumerate(partitions, start=1):
         if part_n in done_parts or not part_files:
             continue
         review_input = coverage_manifest.part_input(plan_sig, part_n, n_parts, part_files)
-        raw_stem = f"{safe_name}{_state_suffix}_{DATE}_p{part_n}of{n_parts}_{plan_sig}"
+        attempt = uuid.uuid4().hex
+        raw_stem = f"{safe_name}{_state_suffix}_{DATE}_p{part_n}of{n_parts}_{attempt}"
+        if os.name == "nt" and len(str(RAW_DIR / raw_stem)) > 210:
+            raw_stem = attempt
+            if len(str(RAW_DIR / raw_stem)) > 210:
+                raise ValueError("Select a shorter --home path for batch artifacts")
         deadline = state.get("deadline_ts")
-        if deadline is not None and time.time() > deadline:
+        if deadline is not None and time.time() >= deadline:
             raise RunDeadlinePassed(f"review deadline passed at [{name}] part {part_n}/{n_parts}")
-        if MAX_PARTS and state.get("parts_done", 0) >= MAX_PARTS:
-            raise PartBudgetExhausted(
-                f"{state['parts_done']} parts in this run (limit {MAX_PARTS})")
+        started = state.get("parts_started", state.get("parts_done", 0))
+        if MAX_PARTS and started >= MAX_PARTS:
+            raise PartBudgetExhausted(f"{started} parts started (limit {MAX_PARTS})")
+        crm.check_window()
+        if cleanup:
+            entry["cleanup"] = cleanup_findings_md(path)
+            cleanup = False
+        state["parts_started"] = started + 1
+        entry["parts_started"] = entry.get("parts_started", 0) + 1
         label = f"project `{name}` part {part_n}/{n_parts}" if n_parts > 1 else f"project `{name}`"
         part_chars = sum(len(c) for _, c in part_files)
         print(f"  [{name}] part {part_n}/{n_parts}: {len(part_files)} files, {part_chars} chars",
@@ -310,14 +369,21 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
         state["heartbeat_ts"] = time.time()
         checkpoint(state)
 
-        system = crm.effective_system_prompt(path, name, [source_path(r) for r, _ in part_files])
-        res = review_part(label, part_files, system)
-        if "error" in res:
-            print(f"  [{name}] retry after error: {res['error']}", file=sys.stderr)
-            state["heartbeat_ts"] = time.time()
-            checkpoint(state)
-            time.sleep(5)
+        system = (session.systems[name].pop(0) if session else
+                  crm.effective_system_prompt(path, name, [source_path(r) for r, _ in part_files]))
+        config.deadline = deadline
+        try:
             res = review_part(label, part_files, system)
+            if ("error" in res and not is_auth_error(res["error"])
+                    and not re.search(r"HTTP(?:Error:| Error)?\s*[45]\d\d", res["error"])):
+                state["heartbeat_ts"] = time.time()
+                checkpoint(state)
+                crm.check_window(5)
+                time.sleep(5)
+                crm.check_window()
+                res = review_part(label, part_files, system)
+        finally:
+            config.deadline = None
         if "error" in res:
             if res.get("unanswered"):
                 unanswered.append(f"p{part_n}={res.get('finish_reason')}")
@@ -326,7 +392,7 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
                 RAW_DIR.mkdir(parents=True, exist_ok=True)
                 atomic_write_text(RAW_DIR / f"{raw_stem}.unanswered.json",
                     json.dumps(mask_structure({
-                    "project": name,
+                    "project": name, **origin,
                     "part": part_n,
                     "of": n_parts,
                     "review_input": review_input,
@@ -334,7 +400,7 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
                     "error": res["error"],
                     "finish_reason": res.get("finish_reason"),
                     "usage": res.get("usage", {}),
-                    "reasoning_tail": res.get("reasoning_tail", ""),
+                    "reasoning_tail": res.get("reasoning_tail", "") if config.INTEGRATED else "",
                     "content_tail": res.get("content_tail", ""),
                     "provider": "gateway",
                     "alias": PROVIDER_ALIAS,
@@ -345,10 +411,14 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
 
         # Artifacts can be the only durable copy. Delay deduplication until the
         # write succeeds so a full disk cannot hide findings from a later retry.
+        if getattr(config, "plan", False):
+            output = "artifact"
         staged = seen.copy() if output == "artifact" and res["findings"] else seen
         delta = persist_part(path, name, res["findings"], staged, output, save=staged is seen)
         delta["elapsed_s"] = res.get("elapsed_s") or 0.0
 
+        if session:
+            session.add_reply(name, part_n, {**res, "artifact": f"{raw_stem}.json"})
         raw_json = json.dumps(
             mask_structure({
                 "project": name,
@@ -370,16 +440,18 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
                 "alias": PROVIDER_ALIAS,
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
                 "parsed": {"findings": res["findings"]},
+                "proof": response_proof(res["findings"]),
             }),
             ensure_ascii=False,
             indent=2,
         )
         RAW_DIR.mkdir(parents=True, exist_ok=True)
         atomic_write_text(RAW_DIR / f"{raw_stem}.json", raw_json)
+        entry.setdefault("answers", []).append(f"{raw_stem}.json")
         if staged is not seen:
             seen.update(staged)
             if delta["new"]:
-                save_seen(SEEN_PATH, seen, SEEN_TTL_DAYS)
+                merge_seen(seen)
 
         if res.get("partial"):
             # Keep valid findings, but retry this part and withhold its coverage.
@@ -409,6 +481,7 @@ def append_findings_md(project_dir: Path, project_name: str, findings: list) -> 
         return []
     f = project_dir / "FINDINGS.md"
     existing_hashes = existing_finding_hashes(f)
+    existing_hashes.update(existing_finding_hashes(project_dir / "FINDINGS-archive.md", include_closed=True))
     findings = [x for x in findings if finding_hash(x) not in existing_hashes]
     if not findings:
         return []
@@ -416,17 +489,19 @@ def append_findings_md(project_dir: Path, project_name: str, findings: list) -> 
     sev_rank = {"P1": 0, "P2": 1, "P3": 2}
     ordered = sorted(findings, key=lambda x: sev_rank.get(x.get("severity", "P3"), 3))
     entries = []
+    from panalysis.routing import _mask
     for finding in ordered:
         sev = finding.get("severity", "P3")
-        cat = mask_secrets(str(finding.get("category", "")))
-        desc = mask_secrets((finding.get("description", "") or "").strip())
-        sug = mask_secrets((finding.get("suggestion", "") or "").strip())
-        file_ref = mask_secrets(f"{finding.get('file','')}:{finding.get('lines','')}")
+        cat = _mask(str(finding.get("category", "")))
+        desc = _mask((finding.get("description", "") or "").strip())
+        sug = _mask((finding.get("suggestion", "") or "").strip())
+        file_ref = _mask(f"{finding.get('file','')}:{finding.get('lines','')}")
         head_desc = desc[:60] + ("..." if len(desc) > 60 else "")
         ev = mask_secrets(" ".join((finding.get("evidence") or "").split()))[:300]
         ev_line = f"**Evidence:** `{ev}`\n" if ev else ""
         entries.append(
             f"## {DATE} · code-review {PROVIDER_TAG}: {head_desc} [{sev}]\n"
+            f"<!-- finding:{finding_hash(finding)} -->\n"
             f"**Context:** auto-cron `{config.WEEKLY_TASK or 'batch'}` (provider={PROVIDER}), file {file_ref}, category={cat}\n"
             f"**What:** {desc}\n"
             f"{ev_line}"
@@ -434,7 +509,7 @@ def append_findings_md(project_dir: Path, project_name: str, findings: list) -> 
             f"**Status:** open\n\n"
         )
     existing = f.read_text(encoding="utf-8") if f.exists() else ""
-    if existing.lstrip().startswith("# Findings"):
+    if existing.lstrip("\ufeff").lstrip().startswith("# Findings"):
         off = first_section_offset(existing)
         head, body = (existing[:off], existing[off:]) if off is not None else (existing, "")
         head = head.rstrip("\n") + "\n\n"
@@ -448,6 +523,7 @@ def send_telegram_digest(state: dict, degraded_info: tuple | None, remaining: li
     totals = {"P1": 0, "P2": 0, "P3": 0}
     rows = []
     artifact_rows = []
+    artifacts = 0
     counted = 0
     completed = set(state.get("completed", []))
     errors = state.get("errors", {})
@@ -459,6 +535,9 @@ def send_telegram_digest(state: dict, degraded_info: tuple | None, remaining: li
         counted += int(name in completed and name not in errors and name not in skipped)
         counts = {sev: st["stats"].get(sev, 0) for sev in ("P1", "P2", "P3")}
         if st.get("review_output") == "artifact":
+            artifacts += sum(counts.values())
+            for sev, n in counts.items():
+                totals[sev] += n
             if any(counts.values()):
                 artifact_rows.append(
                     f"  {name}: {sum(counts.values())} новых (P1={counts['P1']} "
@@ -475,6 +554,8 @@ def send_telegram_digest(state: dict, degraded_info: tuple | None, remaining: li
         head = f"🔍 code-review {PROVIDER_TAG} {DATE}: P1={totals['P1']} P2={totals['P2']} P3={totals['P3']} new findings"
         rows_str = "\n".join(rows) if rows else "  (см. лог)"
         msg = f"{head}\n\n{rows_str}\n\nlog: {log_rel}"
+    if artifacts:
+        msg += f"\nJournals: {sum(totals.values())-artifacts}, artifacts: {artifacts}"
     if errors:
         msg += f"\n{len(errors)} failed"
     if artifact_rows:
@@ -485,6 +566,8 @@ def send_telegram_digest(state: dict, degraded_info: tuple | None, remaining: li
         msg += f"\n\nв артефакт ({raw_rel}):\n" + "\n".join(artifact_rows)
     msg += f"\n\nокон: {state.get('windows', 1)}"
     cov = coverage_manifest.run_manifest(state, DATE, PROVIDER, state.get("status"), remaining)
+    if not cov["complete"]:
+        msg = "Incomplete coverage\n" + msg
     msg += (f"\nпокрытие: {cov['parts']['reviewed']}/{cov['parts']['total']} частей, "
             f"{cov['files_reviewed']} файлов"
             + ("" if cov["complete"] else " — прогон НЕполный"))
@@ -546,8 +629,7 @@ class PartBudgetExhausted(Exception):
     """The batch has used all its parts, including those before a restart."""
 
 
-class RunDeadlinePassed(Exception):
-    """The scheduled review deadline has passed."""
+RunDeadlinePassed = crm.RunDeadlinePassed
 
 
 def rotate_queue(names: list, start_at: str | None) -> list:
@@ -598,7 +680,7 @@ def send_telegram_note(message: str) -> None:
 
 
 def rate_limit_delay(error: crm.RateLimited) -> float:
-    return min(max(error.retry_after or 0, RETRY_DELAY_SEC), 6 * 3600)
+    return max(error.retry_after or 0, RETRY_DELAY_SEC)
 
 
 def provider_retry_delay() -> float | None:
@@ -607,6 +689,8 @@ def provider_retry_delay() -> float | None:
         crm.call_gateway(spec, "ping", "ping")
     except crm.RateLimited as e:
         return rate_limit_delay(e)
+    except crm.RunDeadlinePassed:
+        raise
     except Exception as e:
         print(f"[probe] {type(e).__name__}: {e}", file=sys.stderr)
         return RETRY_DELAY_SEC
@@ -629,7 +713,8 @@ def pause_on_auth_error(state: dict, name: str, err: str, seen: dict) -> int:
     alert = not state.get("auth_alerted")
     state["auth_alerted"] = True
     runstate.save_run(RUN_PATH, state)
-    save_seen(SEEN_PATH, seen, SEEN_TTL_DAYS)
+    publish(state, reason="authentication")
+    merge_seen(seen)
     left = len(runstate.remaining_projects(state))
     print(f"[code-review-cron] PAUSED: authentication failed at [{name}]: {err}; "
           f"{left} projects left, retry in {RETRY_DELAY_SEC // 60} min", file=sys.stderr)
@@ -649,7 +734,9 @@ def summary_from_state(state: dict) -> list:
         elif name in state.get("errors", {}):
             summary.append((name, {"error": state["errors"][name]}))
         elif name in state.get("completed", []):
-            summary.append((name, {"new": []}))
+            entry = state["projects"].get(name, {})
+            summary.append((name, {**entry["stats"], "answers": entry.get("answers", [])}
+                            if entry else {"new": []}))
     return summary
 
 
@@ -662,9 +749,7 @@ def finalize(state: dict, status: str) -> int:
     remaining = runstate.remaining_projects(state)
     coverage = coverage_manifest.run_manifest(state, DATE, PROVIDER, status, remaining)
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(
-        LOG_PATH,
-        json.dumps({"summary": summary, "coverage": coverage}, ensure_ascii=False, indent=2))
+    publish(state, coverage)
     if TELEGRAM_ENABLED:
         try:
             send_telegram_digest(state, degraded_info, remaining)
@@ -679,7 +764,7 @@ def finalize(state: dict, status: str) -> int:
     if degraded:
         print(f"[code-review-cron] DEGRADED: {n_err}/{n_att} failed, log={LOG_PATH}", file=sys.stderr)
         rc = 1
-    if status == "done" and not coverage["complete"]:
+    if status == "done" and (remaining or coverage["incomplete_projects"]):
         print("[code-review-cron] incomplete coverage: "
               + ", ".join(coverage["incomplete_projects"]), file=sys.stderr)
         rc = 1
@@ -718,12 +803,14 @@ def repair_baseline(state: dict) -> dict:
                     break
                 if filename not in proofs:
                     try:
-                        raw = json.loads((RAW_DIR / filename).read_text(encoding="utf-8"))
+                        raw = config.strict_json((RAW_DIR / filename).read_text(encoding="utf-8"))
                         proofs[filename] = complete_raw_proof(raw)
                     except (OSError, ValueError):
                         proofs[filename] = None
                 raw = proofs[filename]
                 if (raw is None or raw.get("project") != name
+                        or raw.get("project_root_hash") != ref.get("project_root_hash")
+                        or raw.get("review_output") != ref.get("review_output")
                         or raw.get("part") != ref.get("part")
                         or raw.get("of") != review_input.get("of")
                         or raw.get("review_input") != review_input):
@@ -737,27 +824,48 @@ def repair_baseline(state: dict) -> dict:
     return result
 
 
-def complete_raw_proof(raw) -> dict | None:
+def response_proof(rows):
+    wire = json.dumps(mask_structure(rows), sort_keys=True, ensure_ascii=False)
+    return {"count": len(rows), "sha256": hashlib.sha256(wire.encode()).hexdigest()}
+
+
+def complete_raw_proof(raw):
     if (not isinstance(raw, dict) or raw.get("partial") is not False
             or raw.get("finish_reason") != "stop"):
         return None
-    content = raw.get("raw_content")
-    parsed = crm.parse_findings(content, validate_review=True)
-    if parsed and not parsed.get("_partial") and isinstance(parsed.get("findings"), list):
-        return raw
     recorded = raw.get("parsed")
-    findings = recorded.get("findings") if isinstance(recorded, dict) else None
-    # Redaction can invalidate embedded JSON. Typed findings predate redaction.
-    if (isinstance(content, str) and "[REDACTED" in content and isinstance(findings, list)
-            and all(crm.valid_review_finding(row) for row in findings)):
-        return raw
-    return None
+    rows = recorded.get("findings") if isinstance(recorded, dict) else None
+    if "proof" in raw:
+        if (not isinstance(rows, list) or not all(crm.valid_review_finding(f) for f in rows)
+                or raw["proof"] != response_proof(rows)):
+            return None
+    parsed = crm.parse_findings(raw.get("raw_content"), validate_review=True)
+    if (not parsed or parsed.get("_partial") or not isinstance(parsed.get("findings"), list)
+            or (rows is not None and len(rows) != len(parsed["findings"]))):
+        return None
+    if "proof" in raw and any(
+            any(expected.get(k) != item.get(k) for k in ("file", "description", "suggestion", "evidence"))
+            for expected, item in zip(rows, parsed["findings"])):
+        return None
+    return raw
+
+
+def valid_part(ref, name, root_hash, output):
+    filename = ref.get("raw_file")
+    if not isinstance(filename, str) or Path(filename).name != filename:
+        return False
+    try:
+        raw = config.strict_json((RAW_DIR / filename).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (complete_raw_proof(raw) is not None and raw.get("project") == name
+            and raw.get("project_root_hash") == root_hash and raw.get("review_output") == output
+            and raw.get("review_input") == ref["review_input"])
 
 
 def load_review_projects() -> dict | None:
     try:
-        registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
-        projects = registry.get("projects") if isinstance(registry, dict) else None
+        projects = config.read_projects(REGISTRY)
         if not isinstance(projects, dict) or not projects:
             raise ValueError("expected a nonempty projects object")
         filenames = set()
@@ -779,8 +887,69 @@ def load_review_projects() -> dict | None:
     return projects
 
 
+def publish(state, coverage=None, reason=None):
+    if coverage is None:
+        coverage = coverage_manifest.run_manifest(state, DATE, PROVIDER, state["status"],
+                                                  runstate.remaining_projects(state))
+    report = {"run_id": state["run_id"], "summary": summary_from_state(state),
+              "coverage": coverage, "paused_until_ts": state.get("paused_until_ts"),
+              "parts_started": state.get("parts_started", 0), "reason": reason}
+    path = LOG_PATH.with_name(LOG_PATH.stem + "_" + uuid.uuid4().hex[:16] + ".log")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(report, ensure_ascii=False, indent=2)
+    atomic_write_text(path, data)
+    atomic_write_text(LOG_PATH, data)
+    print(f"batch {state['run_id']} {state['status']} {path}", file=sys.stderr)
+    session = getattr(config, "session", None)
+    if session:
+        session.batch = {**report, "report": str(path)}
+
+
+def _new_state(projects, last, repair, now):
+    cursor, carry = load_cursor()
+    queue = rotate_queue(list(projects), cursor)
+    state = runstate.new_run(PROVIDER, DATE, queue, now)
+    if repair:
+        state.update(repair=True, repair_baseline=repair_baseline(last) if last else {},
+                     max_chars=MAX_CHARS)
+        # Revalidate the exact fragment plan in review_project before crediting parts.
+        for name, old in (last or {}).get("projects", {}).items():
+            trusted = state["repair_baseline"].get(name, {})
+            if (name in queue and old.get("done_parts")
+                    and len(trusted) < old.get("coverage", {}).get("files_total", 0)):
+                state["projects"][name] = {**old, "stats": dict(runstate._EMPTY_STATS), "answers": []}
+    elif cursor in projects and carry:
+        state["projects"][cursor] = {**carry, "stats": dict(runstate._EMPTY_STATS)}
+    return state
+
+
+def plan_queue(state, projects, session):
+    import copy
+    plan = copy.deepcopy(state)
+    session.planning = True
+    if session.args.resume and session.limit != 1:
+        body = crm.request_body(crm.MODELS[PROVIDER_ALIAS], "ping", "ping")
+        session.bodies.append(body)
+        session.inputs["probe"] = True
+    for name in runstate.remaining_projects(plan):
+        if name in projects and name not in SKIP_NAMES:
+            meta = projects[name]
+            path = registry_path(meta["path"])
+            if path.is_dir():
+                review_project(name, path, {}, plan, review_output(meta))
+    session.planning = False
+    return 0 if session.preview() else None
+
+
 def main(argv: list) -> int:
-    parser = argparse.ArgumentParser(
+    if getattr(config, "preview", False):
+        return _main(argv)
+    with config._state_rmw_lock(RUN_PATH, wait=0, required=True):
+        return _main(argv)
+
+
+def _main(argv: list) -> int:
+    parser = argparse.ArgumentParser(prog="review.py batch",
         description="Review projects in a JSON registry in insertion order.",
         epilog="Set CODE_REVIEW_REGISTRY to the registry filename. Each project needs a path. "
                "Use review_output='findings' to write FINDINGS.md instead of just saving artifacts.")
@@ -797,6 +966,24 @@ def main(argv: list) -> int:
     resume, repair = args.resume, args.repair
     now = time.time()
     state = runstate.load_run(RUN_PATH)
+    session = getattr(config, "session", None)
+
+    def skip(reason):
+        print(f"batch skipped: {reason}", file=sys.stderr)
+        if session:
+            if session.dry:
+                print(json.dumps({"reason": reason, "status": "skipped", "send": False}))
+            else:
+                snapshot = state or runstate.new_run(PROVIDER, DATE, [], now)
+                publish({**snapshot, "status": "skipped"}, reason=reason)
+        return 0
+
+    if session and session.dry and not resume:
+        projects = load_review_projects()
+        if projects is None:
+            return 1
+        preview_state = _new_state(projects, state, repair, now)
+        return plan_queue(preview_state, projects, session)
 
     catch_up = (resume and config.WEEKLY_TASK and PROVIDER == DEFAULT_PROVIDER
                 and runstate.missed_weekend_start(state, PROVIDER, now, config.SCHEDULE_TIMEZONE))
@@ -822,8 +1009,8 @@ def main(argv: list) -> int:
 
     if resume:
         if state is None or state.get("provider") != PROVIDER:
-            return 0
-        if state.get("status") == "paused" and args.wait_for_pause:
+            return skip("no matching run, use batch")
+        if state.get("status") == "paused" and args.wait_for_pause and not getattr(config, "preview", False):
             wake_at = min(state.get("paused_until_ts", 0.0), state["deadline_ts"])
             wait = wake_at - now
             if 0 < wait <= RETRY_DELAY_SEC:
@@ -831,23 +1018,39 @@ def main(argv: list) -> int:
                 time.sleep(wait)
                 current = runstate.load_run(RUN_PATH)
                 if current is None or current["run_id"] != state["run_id"]:
-                    return 0
+                    return skip("queue changed, check status")
                 state = current
                 now = time.time()
         if not runstate.is_resumable(state, now, boot_ts()):
-            return 0
+            if state["status"] == "running":
+                retry = datetime.fromtimestamp(state["heartbeat_ts"] + runstate.STALE_RUNNING_SEC)
+                return skip(f"active run, check status or retry batch --resume at {retry}")
+            return skip(f"{state['status']}, use batch --repair for gaps or batch for a fresh run")
         if now >= state["deadline_ts"]:
+            if getattr(config, "preview", False):
+                return skip("expired, use batch --repair")
             return finalize(state, "abandoned")
-        if now < state.get("paused_until_ts", 0.0):
-            return 0
+        if now < state.get("paused_until_ts", 0.0) and not getattr(config, "preview", False):
+            return skip(f"retry batch --resume at {datetime.fromtimestamp(state['paused_until_ts'])}")
         projects = load_review_projects()
         if projects is None:
             return 1
-        retry_delay = provider_retry_delay()
+        if session and plan_queue(state, projects, session) == 0:
+            return 0
+        if reason := budget_gate():
+            return skip(reason + ", retry batch --resume after reset")
+        config.deadline = state["deadline_ts"]
+        try:
+            retry_delay = None if session and session.limit == 1 else provider_retry_delay()
+        except crm.RunDeadlinePassed:
+            return finalize(state, "abandoned")
+        finally:
+            config.deadline = None
         if retry_delay is not None:
             state["status"] = "paused"
             state["paused_until_ts"] = time.time() + retry_delay
             runstate.save_run(RUN_PATH, state)
+            publish(state)
             return 0
         state["windows"] = state.get("windows", 1) + 1
         print(f"[code-review-cron] resume window {state['windows']}, "
@@ -857,14 +1060,14 @@ def main(argv: list) -> int:
         if BIWEEKLY and not FORCE and iso_week % 2 != RUN_ISOWEEK_PARITY:
             print(f"[code-review-cron] biweekly: skipping ISO week {iso_week} "
                   f"(review only on odd weeks)", file=sys.stderr)
-            return 0
+            return skip("outside scheduled week, use batch next week")
         if (state and state.get("provider") == PROVIDER and state.get("status") == "running"
                 and not runstate.is_resumable(state, now, boot_ts()) and not TAKEOVER):
             age_min = int((now - state.get("heartbeat_ts", now)) / 60)
             print(f"[code-review-cron] run {state.get('run_id')} still active (heartbeat "
                   f"{age_min} min ago). Override using "
                   f"CODE_REVIEW_FORCE=takeover", file=sys.stderr)
-            return 0
+            return skip("active run, check status")
         if not FORCE:
             reason = budget_gate()
             if reason:
@@ -872,7 +1075,7 @@ def main(argv: list) -> int:
                 send_telegram_note(
                     f"⏭ code-review {PROVIDER_TAG} {DATE}: review skipped — {reason}. "
                     f"One-time override: CODE_REVIEW_FORCE=1")
-                return 0
+                return skip(reason + ", retry batch after reset")
         projects = load_review_projects()
         if projects is None:
             return 1
@@ -880,33 +1083,25 @@ def main(argv: list) -> int:
             print(f"[code-review-cron] skipping foreign state for provider="
                   f"{state.get('provider')}", file=sys.stderr)
             state = None
-        if state and state.get("status") not in ("done", "abandoned", "capped") and not FORCE and not repair:
+        if state and state.get("status") not in ("done", "abandoned", "capped") and not FORCE and not repair and not session:
             print("[code-review-cron] closing unfinished review",
                   file=sys.stderr)
             finalize(state, "abandoned")
-        cursor, carry = load_cursor()
-        queue = rotate_queue(list(projects.keys()), cursor)
-        baseline = repair_baseline(state) if repair and state else {}
-        state = runstate.new_run(PROVIDER, DATE, queue, now)
-        if repair:
-            state["repair"] = True
-            state["repair_baseline"] = baseline
-            state["max_chars"] = MAX_CHARS
-        # A capped run carries verified parts forward. Already reported counts stay behind.
-        if cursor and carry and not repair:
-            state["projects"][cursor] = {**carry, "stats": dict(runstate._EMPTY_STATS)}
-            print(f"[code-review-cron] progress carried over [{cursor}]: "
-                  f"{len(carry.get('done_parts', []))} parts already reviewed", file=sys.stderr)
+        state = _new_state(projects, state, repair, now)
+        queue = state["queue"]
+        if session and plan_queue(state, projects, session) == 0:
+            return 0
         print(f"[code-review-cron] starting {DATE} provider={PROVIDER} "
               f"from={queue[0] if queue else '-'}", file=sys.stderr)
 
     RUN_PATH.parent.mkdir(parents=True, exist_ok=True)
     state["status"] = "running"
+    state["parts_started"] = 0
     state["paused_until_ts"] = 0.0
     state["heartbeat_ts"] = time.time()
     runstate.save_run(RUN_PATH, state)
 
-    seen = load_seen(SEEN_PATH)
+    seen = load_seen(SEEN_PATH, strict=True)
 
     for name in runstate.remaining_projects(state):
         meta = projects.get(name, {})
@@ -929,15 +1124,15 @@ def main(argv: list) -> int:
 
         try:
             res = review_project(name, path, seen, state, review_output(meta))
-        except PartBudgetExhausted as e:
+        except (PartBudgetExhausted, crm.RequestLimit) as e:
             runstate.save_run(RUN_PATH, state)
-            save_seen(SEEN_PATH, seen, SEEN_TTL_DAYS)
+            merge_seen(seen)
             save_cursor(name, state["projects"].get(name))
             print(f"[code-review-cron] CAPPED at [{name}]: {e}", file=sys.stderr)
             return finalize(state, "capped")
         except RunDeadlinePassed as e:
             runstate.save_run(RUN_PATH, state)
-            save_seen(SEEN_PATH, seen, SEEN_TTL_DAYS)
+            merge_seen(seen)
             print(f"[code-review-cron] {e}", file=sys.stderr)
             return finalize(state, "abandoned")
         except crm.RateLimited as e:
@@ -945,7 +1140,8 @@ def main(argv: list) -> int:
             state["status"] = "paused"
             state["paused_until_ts"] = time.time() + wait
             runstate.save_run(RUN_PATH, state)
-            save_seen(SEEN_PATH, seen, SEEN_TTL_DAYS)
+            merge_seen(seen)
+            publish(state, reason="rate limit")
             left = len(runstate.remaining_projects(state))
             print(f"[code-review-cron] PAUSED on rate-limit at [{name}]: "
                   f"{left} projects left, retry in {int(wait)}s", file=sys.stderr)
@@ -986,7 +1182,7 @@ def main(argv: list) -> int:
         state["completed"].append(name)
         checkpoint(state)
 
-    save_seen(SEEN_PATH, seen, SEEN_TTL_DAYS)
+    merge_seen(seen)
     left = runstate.remaining_projects(state)
     now = time.time()
     waiting_for_retry = any(
@@ -999,6 +1195,7 @@ def main(argv: list) -> int:
         state["status"] = "paused"
         state["paused_until_ts"] = now + RETRY_DELAY_SEC
         runstate.save_run(RUN_PATH, state)
+        publish(state, reason="retry")
         print(f"[code-review-cron] PAUSED: {len(left)} projects need a retry "
               f"({', '.join(left)}), retry in {RETRY_DELAY_SEC // 60} min "
               f"({state['infra_pauses']}/{INFRA_RETRY_WINDOWS})", file=sys.stderr)

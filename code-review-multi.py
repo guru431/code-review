@@ -1,5 +1,7 @@
 """Source selection, model requests, parsing and manual reviews."""
 
+from email.utils import parsedate_to_datetime
+import math
 import fnmatch
 import functools
 import glob
@@ -16,7 +18,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from crutils import mask_secrets, mask_structure, project_root_hash, registry_path
+from crutils import mask_secrets, mask_structure, project_root_hash
 
 import review_config as config
 from review_config import (GATEWAY_BASE_URL, MODELS, REGISTRY, WIKI_PROJECTS,
@@ -82,44 +84,47 @@ REPORT_DATA_SUFFIXES = (".json", ".html", ".htm")
 _MASK_CHARS = frozenset("*?[")
 
 
-@functools.lru_cache(maxsize=None)
-def _review_exclude_dirs(registry: Path) -> tuple[str, ...]:
-    """Read optional per-project directory and glob exclusions."""
-    if not registry.exists() and not config.INTEGRATED and not os.getenv("CODE_REVIEW_REGISTRY"):
-        return ()
-    try:
-        projects = json.loads(registry.read_text(encoding="utf-8")).get("projects", {})
-    except (OSError, ValueError) as e:
-        if not config.INTEGRATED:
-            raise ValueError(f"Cannot load configured registry {registry}") from e
-        print(f"WARN review_exclude: реестр {registry} не прочитан ({e}) — "
-              f"исключений по пути нет", file=sys.stderr)
-        return ()
+@functools.lru_cache(maxsize=8)
+def _exclusions(registry, stamp):
     out = []
-    for name, meta in projects.items():
-        prefixes = meta.get("review_exclude")
-        if not prefixes:
-            continue
-        if not isinstance(prefixes, list) or not meta.get("path"):
-            print(f"WARN review_exclude: {name} — нужен список каталогов и path проекта",
-                  file=sys.stderr)
-            continue
-        root = registry_path(meta["path"])
-        for rel in prefixes:
-            if not isinstance(rel, str) or not rel.strip("/"):
-                continue
-            if _MASK_CHARS & set(rel):
-                out.append(glob.escape(os.path.normcase(os.path.abspath(root))) + os.sep
-                           + os.path.normcase(rel.strip("/")))
-            else:
-                out.append(os.path.normcase(os.path.abspath(root / rel.strip("/"))) + os.sep)
+    for meta in config.read_projects(registry, optional=True).values():
+        root = (registry.parent / meta["path"].replace("\\", "/")).resolve()
+        for rule in meta.get("review_exclude", []):
+            base = glob.escape(os.path.normcase(str(root)))
+            rel = os.path.normcase(rule.replace("\\", "/").strip("/"))
+            out.append(os.path.join(base, rel))
     return tuple(out)
 
 
+def _review_exclude_dirs(registry):
+    try:
+        stamp = registry.stat().st_mtime_ns
+    except FileNotFoundError:
+        stamp = None
+    return _exclusions(registry, stamp)
+
+
 def _review_excluded(p: Path) -> bool:
-    s = os.path.normcase(os.path.abspath(p))
-    return any(s.startswith(d) if d.endswith(os.sep) else fnmatch.fnmatchcase(s, d)
-               for d in _review_exclude_dirs(REGISTRY))
+    rules = _review_exclude_dirs(REGISTRY)
+    if not rules:
+        return False
+    p = p.resolve()
+    return any(fnmatch.fnmatchcase(os.path.normcase(str(part)), rule)
+               for part in (p, *p.parents) for rule in rules)
+
+
+CPP = {".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}
+selection = {}
+nested_roots = []
+unmerged = []
+versions = {}
+changes = {}
+deletions = []
+
+
+def _skip(p, reason):
+    selection[str(p)] = reason
+    return False
 
 
 def _has_excluded_part(parts) -> bool:
@@ -127,9 +132,9 @@ def _has_excluded_part(parts) -> bool:
                for part in parts)
 
 
-def _passes_filter(p: Path, *, root: Path | None = None) -> bool:
-    if p.is_symlink() or not p.is_file():
-        return False
+def _passes_filter(p: Path, *, root: Path | None = None, blob=None) -> bool:
+    if p.is_symlink() or (blob is None and not p.is_file()):
+        return _skip(p, "link_or_missing")
     if root is not None:
         try:
             relative = p.relative_to(root)
@@ -143,7 +148,7 @@ def _passes_filter(p: Path, *, root: Path | None = None) -> bool:
     if _has_excluded_part(relative.parts if root is not None else p.parts) or _review_excluded(p):
         return False
     # Без учёта регистра — по той же причине, что и _has_excluded_part.
-    if p.suffix in REPORT_DATA_SUFFIXES and any(
+    if p.suffix.lower() in REPORT_DATA_SUFFIXES and any(
             part.lower() == REPORTS_DIR for part in p.parts):
         return False
     # Имя и суффикс — тоже без учёта регистра: на Windows `.MCP.json` с токенами
@@ -163,25 +168,32 @@ def _passes_filter(p: Path, *, root: Path | None = None) -> bool:
     shebang = False
     if not suffix and not source_name and not config_name:
         try:
-            with p.open("rb") as stream:
-                shebang = stream.read(2) == b"#!"
+            if blob is not None:
+                shebang = blob.startswith(b"#!")
+            else:
+                with p.open("rb") as stream:
+                    shebang = stream.read(2) == b"#!"
         except OSError:
             return False
-    if suffix not in EXTENSIONS and not source_name and not config_name and not shebang:
-        return False
+    cpp = getattr(config, "cpp", False) and suffix in CPP
+    if suffix not in EXTENSIONS and not cpp and not source_name and not config_name and not shebang:
+        return _skip(p, "unsupported")
     if p.name == "build_exe.ps1":
         return False
     try:
-        if (p.stat().st_size > MAX_FILE_SIZE
-                and suffix not in SOURCE_EXTENSIONS and not source_name and not shebang):
-            return False
+        if ((p.stat().st_size if blob is None else len(blob)) > MAX_FILE_SIZE
+                and suffix not in SOURCE_EXTENSIONS and not cpp and not source_name and not shebang):
+            return _skip(p, "too_large")
     except OSError:
         return False
     return True
 
 
 def _read_text(p: Path) -> str | None:
-    raw = p.read_bytes()
+    return _decode(p.read_bytes())
+
+
+def _decode(raw: bytes) -> str | None:
     if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         encodings = ("utf-32",)
     elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -214,7 +226,7 @@ def _git_tracked_paths(target: Path) -> list[Path] | None:
     try:
         r = subprocess.run(
             ["git", *(["-c", "safe.directory=*"] if config.INTEGRATED else []), "-C", str(target), "ls-files", "-z"],
-            capture_output=True, encoding="utf-8", errors="strict", timeout=120,
+            capture_output=True, encoding="utf-8", errors="strict", timeout=120, env=config.git_env(),
         )
         err = r.stderr.strip()
     except UnicodeDecodeError as e:
@@ -222,7 +234,11 @@ def _git_tracked_paths(target: Path) -> list[Path] | None:
     except (OSError, subprocess.SubprocessError) as e:
         r, err = None, f"{type(e).__name__}: {e}"
     if r is not None and r.returncode == 0:
-        return [target / rel for rel in r.stdout.split("\0") if rel.strip()]
+        paths = [target / rel for rel in r.stdout.split("\0") if rel]
+        if len(set(paths)) < len(paths):
+            print("Unmerged index entries: reviewing the working copy once", file=sys.stderr)
+            unmerged.extend(p.relative_to(target).as_posix() for p, n in Counter(paths).items() if n > 1)
+        return list(dict.fromkeys(paths))
     if not any((d / ".git").exists() for d in (target, *target.parents)):
         return None
     raise RuntimeError(f"git ls-files в {target} не отработал: {err}")
@@ -245,6 +261,12 @@ def _walk_paths(target: Path) -> list[Path]:
                        and d not in EXCLUDED_PARTS_EXACT
                        and not (Path(dirpath) / d).is_symlink()
                        and not getattr(Path(dirpath) / d, "is_junction", lambda: False)()]
+        for name in dirnames.copy():
+            folder = Path(dirpath) / name
+            if (os.path.lexists(folder / ".git") or folder.resolve() != folder
+                    or folder.resolve() == ROOT):
+                nested_roots.append(folder.relative_to(target).as_posix())
+                dirnames.remove(name)
         for fn in filenames:
             out.append(Path(dirpath) / fn)
     return out
@@ -255,7 +277,13 @@ def _candidate_paths(target: Path) -> list[Path]:
     paths = _git_tracked_paths(target)
     if paths is None:
         paths = _walk_paths(target)
-    return sorted(p for p in paths if _passes_filter(p, root=target))
+    out = []
+    for p in sorted(paths):
+        if _passes_filter(p, root=target):
+            out.append(p)
+        else:
+            selection.setdefault(str(p), "excluded")
+    return out
 
 
 def log_target_name(target_rel: str) -> str:
@@ -270,9 +298,11 @@ def log_target_name(target_rel: str) -> str:
 def collect_files(target: Path) -> list[tuple[str, str]]:
     """Собрать production скрипты в target. Без tests/, .claude/, секретов."""
     files: list[tuple[str, str]] = []
+    target = target.resolve()
     for p in _candidate_paths(target):
         content = _read_text(p)
         if content is None:
+            _skip(p, "binary")
             continue
         files.append((_rel_label(p, target), content))
     return files
@@ -288,20 +318,30 @@ def collect_file_names(target: Path) -> list[str]:
     return [_rel_label(p, target) for p in _candidate_paths(target)]
 
 
-def collect_diff_files(base_ref: str | None = None) -> tuple[Path, list[tuple[str, str]]]:
-    """Собрать только изменённые файлы из git repo в CWD.
+def partition(files, part):
+    if not part:
+        return files
+    n, m = map(int, part.split("/"))
+    if not 1 <= n <= m <= len(files):
+        raise ValueError(f"Expected 1 <= N <= M <= {len(files)} selected files")
+    q, remainder = divmod(len(files), m)
+    start = (n - 1) * q + min(n - 1, remainder)
+    return files[start:start + q + (n <= remainder)]
 
-    Без base_ref: modified + staged + untracked относительно HEAD.
-    С base_ref: + diff от base_ref до HEAD.
-    Возвращает (repo_root, files).
-    """
+
+def collect_diff_files(base_ref: str | None = None, *, staged=False, directory=None):
+    """Read the real index separately. Never open a removed path as a tracked file."""
+    versions.clear()
+    changes.clear()
+    deletions.clear()
+
     def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
                 ["git", *args],
                 # Не подменять байты имён U+FFFD: такой путь исчезает из ревью.
                 capture_output=True, text=True, cwd=str(cwd), encoding="utf-8",
-                errors="strict",
+                errors="strict", env=config.git_env(),
                 # Как у _git_tracked_paths: зависший git (lock-файл индекса,
                 # сетевая ФС) иначе подвешивал diff-прогон бессрочно и молча.
                 timeout=120,
@@ -311,7 +351,7 @@ def collect_diff_files(base_ref: str | None = None) -> tuple[Path, list[tuple[st
         except UnicodeDecodeError as e:
             raise SystemExit(f"git {' '.join(args)} в {cwd}: имена не в UTF-8") from e
 
-    cwd = Path.cwd()
+    cwd = directory or Path.cwd()
     res = _git(["rev-parse", "--show-toplevel"], cwd)
     if res.returncode != 0:
         raise SystemExit(f"Not a git repo: {cwd}\n{res.stderr.strip()}")
@@ -331,32 +371,71 @@ def collect_diff_files(base_ref: str | None = None) -> tuple[Path, list[tuple[st
             )
         return [n for n in r.stdout.split("\0") if n.strip()]
 
-    names: list[str] = []
-    # Репо без коммитов: `diff HEAD` тут падает штатно, а не «сломался git».
+    index = {}
+    conflicts = set()
+    for entry in _git_names(["ls-files", "-s", "-z"]):
+        meta, name = entry.split("\t", 1)
+        mode, sha, stage = meta.split()
+        if stage != "0":
+            conflicts.add(name)
+        elif mode.startswith("100"):
+            index[name] = sha
+    if conflicts:
+        unmerged.extend(sorted(conflicts))
+        if staged:
+            raise ValueError("Unmerged index: resolve conflicts before staged review")
+        print("Unmerged index entries: reviewing the working copy once", file=sys.stderr)
+    cached = set(_git_names(["diff", "--cached", "--name-only", "-z", "--no-renames", "--"]))
+    removed = cached - index.keys() - conflicts
+    working, others = set(), set()
     has_head = _git(["rev-parse", "--verify", "-q", "HEAD"], repo_root).returncode == 0
-    # working tree vs HEAD (modified + staged in one shot)
-    if has_head:
-        names += _git_names(["diff", "--name-only", "-z", "HEAD"])
-    else:
-        names += _git_names(["ls-files", "-z", "--cached"])
-    # untracked (но tracked-eligible — exclude .gitignore'd)
-    names += _git_names(["ls-files", "-z", "--others", "--exclude-standard"])
-    # diff vs base ref (e.g. main) — если задан
-    if base_ref:
-        if base_ref.startswith("-"):
-            raise SystemExit("Invalid Git reference")
-        names += _git_names(["diff", "--name-only", "-z", f"{base_ref}...HEAD"])
-
-    names = sorted(set(names))
-    files: list[tuple[str, str]] = []
-    for rel in names:
+    base = "HEAD" if has_head else None
+    if not staged:
+        others = set(_git_names(["ls-files", "-z", "--others", "--exclude-standard"]))
+        working = set(_git_names(["diff", "--name-only", "-z", "--"]))
+        removed.update(rel for rel in working if not (repo_root / rel).exists())
+        if base_ref:
+            if base_ref.startswith("-"):
+                raise SystemExit("Invalid Git reference")
+            base = _git_names(["merge-base", base_ref, "HEAD"])[0].strip()
+            branch = set(_git_names(["diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--"]))
+            working |= branch
+            removed |= branch - index.keys() - conflicts
+        working = (working & index.keys()) | others | conflicts
+    deletions.extend(sorted(rel for rel in removed
+                            if not _has_excluded_part(Path(rel).parts)
+                            and not _review_excluded(repo_root / rel)))
+    files = []
+    for rel in sorted((cached & index.keys()) | working):
         p = repo_root / rel
-        if not _passes_filter(p, root=repo_root):
-            continue
-        content = _read_text(p)
-        if content is None:
-            continue
-        files.append((_rel_label(p, repo_root), content))
+        label = _rel_label(p, repo_root)
+        bodies = []
+        if rel in cached and rel in index:
+            raw = subprocess.run(["git", "cat-file", "blob", index[rel]], cwd=repo_root,
+                                 capture_output=True, check=True, timeout=120, env=config.git_env()).stdout
+            if _passes_filter(p, root=repo_root, blob=raw):
+                bodies.append(("index", _decode(raw)))
+        if rel in working and _passes_filter(p, root=repo_root):
+            bodies.append(("working", _read_text(p)))
+        for origin, body in bodies:
+            if body is None or (origin == "working" and ("index", body) in bodies):
+                continue
+            key = label + " [index]" if origin == "index" and len(bodies) > 1 and bodies[1][1] != body else label
+            versions[key] = origin
+            files.append((key, body))
+            if getattr(config, "changed_lines", False):
+                args = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0"]
+                if origin == "index":
+                    args += ["--cached"]
+                if base:
+                    args.append(base)
+                patch = _git([*args, "--", ":(literal)" + rel], repo_root)
+                if patch.returncode:
+                    raise ValueError(f"Cannot determine changed ranges for {rel}")
+                ranges = [(int(a), int(a) + int(n or 1) - 1)
+                          for a, n in re.findall(r"(?m)^@@ .*? \+(\d+)(?:,(\d+))? @@", patch.stdout)
+                          if n != "0"]
+                changes[key] = [(1, len(body.splitlines()))] if rel in others or not base else ranges
     return repo_root, files
 
 
@@ -463,7 +542,7 @@ _ARCHIVE_ITEM_RE = re.compile(r"(?m)^\d+\.[ \t]+\*\*.*(?:\n[ \t]+\S.*)*")
 
 def _archived_path_excluded(rel: str, project_dir: Path) -> bool:
     """Файл записи архива ревью не читает (EXCLUDED_PARTS или `review_exclude`)."""
-    if "/" not in rel:          # «файл указан» в свободном тексте — не путь
+    if "/" not in rel and "." not in rel:
         return False
     p = Path(rel)
     return (_has_excluded_part(p.parts)
@@ -474,7 +553,7 @@ def _path_in_files(rel: str, files: list[str]) -> bool:
     """Путь записи архива — один из файлов части (или каталог над ними).
 
     Normalize absolute and project-relative file labels."""
-    if "/" not in rel:          # «файл указан» в свободном тексте — не путь
+    if "/" not in rel and "." not in rel:
         return True
     rel = rel.lower()
     return any(f == rel or f.endswith("/" + rel) or rel.endswith("/" + f)
@@ -485,9 +564,9 @@ def _path_in_files(rel: str, files: list[str]) -> bool:
 def _archive_wontfix_titles(project_dir: Path, files: list[str] | None = None) -> list[str]:
     """Deduplicate declined or deferred findings relevant to this partition."""
     f = project_dir / "FINDINGS-archive.md"
-    if f.is_symlink() or not f.is_file():
+    if f.is_symlink() or not f.is_file() or _review_excluded(f):
         return []
-    txt = f.read_text(encoding="utf-8", errors="replace")
+    txt = mask_secrets(f.read_text(encoding="utf-8-sig", errors="replace"))
     entries: list[tuple[str, str, list[str]]] = []
     for block in re.split(r"(?m)(?=^## )", txt):
         if not block.startswith("## "):
@@ -500,7 +579,7 @@ def _archive_wontfix_titles(project_dir: Path, files: list[str] | None = None) -
         if m and files is not None and not _path_in_files(m.group(1), files):
             continue
         title = block.splitlines()[0][3:].strip()
-        if m and "/" in m.group(1):
+        if m and ("/" in m.group(1) or "." in m.group(1)):
             # Файл — первым, служебный префикс — долой: заголовок авто-находки
             # обрезан на 60 знаках и без пути не говорит ревьюеру, о каком месте
             # речь. Прогон 2026-10-10 переоткрыл две находки, отклонённые 04.10
@@ -519,6 +598,7 @@ def _archive_wontfix_titles(project_dir: Path, files: list[str] | None = None) -
         elif resolved not in grouped:
             grouped.add(resolved)
             out.append(f"записей: {counts[resolved]} — {resolved}")
+            out.extend(t for t, r, subitems in entries if r == resolved and not subitems)
         out.extend(items)
     return out
 
@@ -530,9 +610,9 @@ def _archive_ideas_titles(project_dir: Path) -> list[str]:
     ровно тот же, что у архива находок, — не предлагать повторно отвергнутое.
     """
     f = project_dir / "IDEAS-archive.md"
-    if f.is_symlink() or not f.is_file():
+    if f.is_symlink() or not f.is_file() or _review_excluded(f):
         return []
-    txt = f.read_text(encoding="utf-8", errors="replace")
+    txt = mask_secrets(f.read_text(encoding="utf-8-sig", errors="replace"))
     out: list[str] = []
     for block in re.split(r"(?m)(?=^## )", txt):
         if not block.startswith("## "):
@@ -543,7 +623,7 @@ def _archive_ideas_titles(project_dir: Path) -> list[str]:
     return out
 
 
-def _solution_titles(project_name: str) -> list[str]:
+def _solution_titles(project_name: str, project_dir=None) -> list[str]:
     """Read the most recently updated decisions first."""
     d = _wiki_project_dir(project_name)
     if d is None:
@@ -557,11 +637,12 @@ def _solution_titles(project_name: str) -> list[str]:
             return 0.0
 
     for p in sorted(d.glob("solution-*.md"), key=_mtime, reverse=True):
-        if p.is_symlink():
+        if (p.is_symlink() or _review_excluded(p)
+                or (project_dir and _review_excluded(Path(project_dir) / p.name))):
             continue
         title = p.stem
         try:
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in mask_secrets(p.read_text(encoding="utf-8", errors="replace")).splitlines():
                 if line.startswith("# "):
                     title = f"{p.stem}: {line[2:].strip()}"
                     break
@@ -577,7 +658,7 @@ def _load_adjudication_denylist(project_dir: Path | None, project_name: str | No
     """Respect past decisions within a bounded context budget."""
     archive = (_archive_wontfix_titles(Path(project_dir), files)
                if project_dir is not None else [])
-    solutions = _solution_titles(project_name) if project_name else []
+    solutions = _solution_titles(project_name, project_dir) if project_name else []
     ideas = (_archive_ideas_titles(Path(project_dir))
              if (include_ideas and project_dir is not None) else [])
     # (источник, текст, лимит на запись): архив первым — он единственный источник,
@@ -628,20 +709,29 @@ def build_user_message(files: list[tuple[str, str]], project_label: str = "пр�
     from source_chunks import slice_info
     parts = [f"Production sources for {project_label}:\n" if config.INTEGRATED else "Production sources:\n"]
     for rel, content in files:
+        content = mask_outbound(content)
         info = slice_info(rel)
         note = ""
         if info:
             rel, start, end, total, sha, line = info
-            note = (f"Фрагмент исходного файла: символы {start}:{end}/{total}, "
-                    f"начальная строка {line}. В findings.file указывай исходный путь.\n")
+            note = (f"Source slice {start}:{end}/{total}, starting at line {line}. "
+                    "Use original path and line numbers.\n")
         # Fence длиннее самой длинной серии бэктиков в файле (как в CommonMark):
         # ``` внутри кода иначе закрывал блок, и следующие FILE-секции ревьюер
         # читал как продолжение чужого кодового блока.
+        if rel in versions:
+            note += f"Version: {versions[rel]}\n"
+        if rel in changes:
+            note += f"Changed lines: {changes[rel]}. Include relation (changed, related, preexisting).\n"
         longest = max((len(m) for m in re.findall(r"`+", content)), default=0)
         fence = "`" * max(3, longest + 1)
         parts.append(f"\n===== FILE: {rel} =====\n{note}{fence}\n{content}\n{fence}\n")
     parts.append("\nReview the files and return only JSON as specified in the system prompt.")
-    return "".join(parts)
+    return PreparedMessage("".join(parts))
+
+
+class PreparedMessage(str):
+    """Every input section has already been masked separately."""
 
 
 # Rate-limit (окно провайдера исчерпано) и transient upstream — разные вещи.
@@ -653,7 +743,7 @@ MAX_5XX_RETRIES = 4   # 4 попытки, паузы 30/60/90 — как был�
 RATE_RETRIES = 1      # один короткий ретрай: короткие burst-лимиты существуют
 
 
-class RateLimited(Exception):
+class RateLimited(RuntimeError):
     """Окно провайдера исчерпано: 429/529 не снялся коротким ретраем.
 
     Наследует Exception, поэтому вызывающие с `except Exception`
@@ -683,6 +773,11 @@ def _parse_retry_after(headers: dict) -> float | None:
         try:
             n = float(raw)
         except (TypeError, ValueError):
+            try:
+                return max(0, parsedate_to_datetime(raw).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if not math.isfinite(n):
             continue
         if n > 1e12:           # epoch в миллисекундах
             n = n / 1000.0 - time.time()
@@ -717,10 +812,31 @@ def neutralize_chat_tags(text: str) -> str:
     return CHAT_TAG_RE.sub(r"‹\1›", text)
 
 
-def call_gateway(spec: dict, system: str, user: str,
-                 key_name: str = "review", *, timeout: int = 600) -> dict:
-    """All reviewer and analysis messages cross this redaction boundary."""
-    api_key = load_key(spec.get("key", key_name))
+class RunDeadlinePassed(TimeoutError):
+    pass
+
+
+class RequestLimit(TimeoutError):
+    pass
+
+
+def check_window(wait=0):
+    deadline = getattr(config, "deadline", None)
+    if deadline and time.time() + wait >= deadline:
+        raise RunDeadlinePassed("review deadline reached")
+    session = getattr(config, "session", None)
+    if session and session.limit and session.requests >= session.limit:
+        raise RequestLimit("request limit reached")
+
+
+def request_body(spec, system, user):
+    """Use exactly the same payload for preview and transport."""
+    if getattr(config, "language", None):
+        language = "Russian" if config.language == "ru" else "English"
+        system = system.replace("JSON in English", "JSON")
+        system += f"\nWrite descriptions and explanations in {language}. Keep keys, labels and quotes literal."
+    if not isinstance(user, PreparedMessage):
+        user = mask_outbound(user)
     system, user = neutralize_chat_tags(system), neutralize_chat_tags(user)
     # «‹» без подмены здесь — цитата модели из прошлого ответа (находка у
     # верификатора), подмена в ней та же.
@@ -732,7 +848,7 @@ def call_gateway(spec: dict, system: str, user: str,
         "max_tokens": spec.get("max_tokens", 32000),
         "messages": [
             {"role": "system", "content": mask_outbound(system)},
-            {"role": "user", "content": mask_outbound(user)},
+            {"role": "user", "content": user},
         ],
     }
     if not config.INTEGRATED:
@@ -741,6 +857,16 @@ def call_gateway(spec: dict, system: str, user: str,
         body_dict.pop("max_tokens")
         if os.getenv("CODE_REVIEW_MAX_TOKENS"):
             body_dict["max_tokens"] = int(os.environ["CODE_REVIEW_MAX_TOKENS"])
+    return body_dict
+
+
+def call_gateway(spec: dict, system: str, user: str,
+                 key_name: str = "review", *, timeout: int = 600) -> dict:
+    api_key = load_key(spec.get("key", key_name))
+    body_dict = request_body(spec, system, user)
+    session = getattr(config, "session", None)
+    if session:
+        session.check_body(body_dict, system)
     body = json.dumps(body_dict).encode("utf-8")
     t0 = time.time()
     attempt = 0        # израсходованные попытки на 5xx
@@ -748,6 +874,9 @@ def call_gateway(spec: dict, system: str, user: str,
     while True:
         # Свежий Request на каждой попытке: переиспользование одного объекта через urlopen
         # после HTTPError может не переотправить body (opener мутирует req).
+        check_window()
+        if getattr(config, "session", None):
+            config.session.requests += 1
         req = urllib.request.Request(
             f"{GATEWAY_BASE_URL}/chat/completions",
             data=body,
@@ -762,21 +891,25 @@ def call_gateway(spec: dict, system: str, user: str,
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
-            return {"elapsed_s": round(time.time() - t0, 2), "response": json.loads(raw)}
+            return {"elapsed_s": round(time.time() - t0, 2), "response": config.strict_json(raw)}
         except urllib.error.HTTPError as e:
             hdrs = {k.lower(): v for k, v in dict(e.headers or {}).items()}
             if e.code in RATE_LIMIT_CODES:
                 _log_ratelimit(e.code, hdrs)
-                if rate_attempt < RATE_RETRIES:
+                wait = _parse_retry_after(hdrs)
+                wait = 60 if wait is None else wait
+                if rate_attempt < RATE_RETRIES and wait <= 60:
                     rate_attempt += 1
-                    sys.stderr.write(f"  шлюз {e.code}, short retry in 60s\n")
-                    time.sleep(60)
+                    sys.stderr.write(f"  шлюз {e.code}, short retry in {wait:g}s\n")
+                    check_window(wait)
+                    time.sleep(wait)
                     continue
                 raise RateLimited(e.code, _parse_retry_after(hdrs), hdrs) from e
             if e.code in RETRYABLE_5XX and attempt < MAX_5XX_RETRIES - 1:
                 attempt += 1
                 wait = 30 * attempt
                 sys.stderr.write(f"  шлюз {e.code}, retry {attempt}/{MAX_5XX_RETRIES} in {wait}s\n")
+                check_window(wait)
                 time.sleep(wait)
                 continue
             raise
@@ -845,7 +978,7 @@ def _salvage_findings(s: str) -> list[dict]:
     последний. Best-effort: возвращает список (возможно пустой).
     """
     out: list[dict] = []
-    idx = s.find('"findings"')
+    idx = 0 if s.startswith("[") else s.find('"findings"')
     if idx < 0:
         return out
     br = s.find("[", idx)
@@ -875,12 +1008,12 @@ def _salvage_findings(s: str) -> list[dict]:
                 if depth == 0 and obj_start is not None:
                     chunk = s[obj_start : i + 1]
                     try:
-                        out.append(json.loads(chunk))
-                    except json.JSONDecodeError:
+                        out.append(config.strict_json(chunk))
+                    except ValueError:
                         try:
-                            out.append(json.loads(_strip_trailing_commas(
+                            out.append(config.strict_json(_strip_trailing_commas(
                                 _sanitize_invalid_json_escapes(chunk))))
-                        except json.JSONDecodeError:
+                        except ValueError:
                             pass
                     obj_start = None
             elif c == "]" and depth == 0:
@@ -895,7 +1028,7 @@ _FILE_FIELD_MAX = 200
 def _normalize_file_field(f: dict) -> dict:
     """Do not propagate accidental source dumps in the file field."""
     raw = f.get("file")
-    if isinstance(raw, str) and ("\n" in raw or len(raw) > _FILE_FIELD_MAX):
+    if isinstance(raw, str) and ("\n" in raw or "\r" in raw):
         head = raw.splitlines()[0] if raw.splitlines() else ""
         f["file"] = head.strip()[:_FILE_FIELD_MAX]
     return f
@@ -914,88 +1047,87 @@ def valid_review_finding(finding: object) -> bool:
             and ("lines" not in finding or type(finding["lines"]) in (int, str)))
 
 
-def parse_findings(content: str | None, *, validate_review: bool = False) -> dict | None:
-    if not isinstance(content, str) or not content:
+def parse_findings(content: str | None, *, validate_review=False, files=None):
+    """Only a whole, unambiguous reply proves coverage. Salvage rows independently."""
+    if not isinstance(content, str) or not content.strip():
         return None
-    import re
-    s = content.strip()
-
-    def _try_load(text: str) -> dict | None:
+    text = content.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
+    if fence:
+        text = fence[1].strip()
+    partial = False
+    try:
+        data = config.strict_json(text)
+    except ValueError:
+        partial = True
+        text = re.sub(r"^```(?:json)?\s*", "", text)
         try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            # Санитайзер escape и срез висячих запятых на валидном JSON — no-op,
-            # поэтому их можно применять вместе одной второй попыткой.
-            try:
-                parsed = json.loads(_strip_trailing_commas(
-                    _sanitize_invalid_json_escapes(text)))
-            except json.JSONDecodeError:
+            data = config.strict_json(_strip_trailing_commas(_sanitize_invalid_json_escapes(text)))
+        except ValueError:
+            starts = [m.start() for m in re.finditer(r'(?<!\\)"findings"\s*:\s*\[', text)]
+            if not starts or text.startswith("["):
+                starts = [0]
+            rows = [item for start in starts for item in _salvage_findings(text[start:])]
+            if not rows:
                 return None
-        # bare-list ответ — модель вернула сразу массив findings
-        if isinstance(parsed, list):
-            parsed = {"findings": parsed}
-        # скаляр/строка — валидный JSON, но не результат ревью: отвергнуть,
-        # пусть отработает остальная salvage-цепочка
-        if not isinstance(parsed, dict):
-            return None
-        # гарантия: findings (если есть) — список словарей
-        if "findings" in parsed:
-            fnd = parsed["findings"]
-            if not isinstance(fnd, list):
+            data = {"findings": rows}
+    if isinstance(data, list):
+        data = {"findings": data}
+    if not isinstance(data, dict):
+        return None
+    if "findings" not in data:
+        return {} if validate_review else data
+    if not isinstance(data["findings"], list):
+        return None
+    out = {"findings": []}
+    if isinstance(data.get("summary"), str):
+        out["summary"] = data["summary"]
+    if not validate_review and isinstance(data.get("requirements"), list):
+        out["requirements"] = data["requirements"]
+    sources = {}
+    if files is not None:
+        from source_chunks import source_path
+        for label, src in files:
+            sources.setdefault(source_path(label), []).append(neutralize_chat_tags(mask_outbound(src)))
+    for row in data["findings"]:
+        if not isinstance(row, dict):
+            if not validate_review:
                 return None
-            if not validate_review and any(not isinstance(x, dict) for x in fnd):
-                return None
-            rows = [_normalize_file_field(x) for x in fnd if isinstance(x, dict)]
-            if validate_review:
-                rows = [row for row in rows if valid_review_finding(row)]
-                if fnd and not rows:
-                    return None
-                if len(rows) != len(fnd):
-                    parsed["_partial"] = True
-            parsed["findings"] = rows
-        return parsed
-
-    # 1. Прямой JSON (с фолбэком на санитизацию инвалидных \uXXXX)
-    parsed = _try_load(s)
-    if parsed is not None:
-        return parsed
-
-    # 2. Fenced ```json ... ``` блок (с закрывающим fence)
-    m = re.search(r"```(?:json)?\s*\n(.*?)\n```", s, re.DOTALL)
-    if m:
-        parsed = _try_load(m.group(1).strip())
-        if parsed is not None:
-            return parsed
-
-    # 2b. Незакрытый leading-fence (```json\n... без закрывающего ```)
-    m = re.match(r"```(?:json)?\s*\n(.*)$", s, re.DOTALL)
-    if m:
-        parsed = _try_load(m.group(1).strip())
-        if parsed is not None:
-            return parsed
-
-    # 3. Наибольший {...} объект (наивно, ищем последнюю }; матчинг через первое {)
-    start = s.find("{")
-    end = s.rfind("}")
-    if start >= 0 and end > start:
-        parsed = _try_load(s[start : end + 1])
-        if parsed is not None:
-            return parsed
-
-    # 4. Salvage из оборванного JSON: достать завершённые finding-объекты.
-    salvaged = [_normalize_file_field(row) for row in _salvage_findings(s)]
-    if validate_review:
-        salvaged = [row for row in salvaged if valid_review_finding(row)]
-    if salvaged:
-        msum = re.search(r'"summary"\s*:\s*"((?:[^"\\]|\\.)*)"', s)
-        return {
-            "summary": msum.group(1) if msum else None,
-            # Та же нормализация `file`, что и на целом ответе: усечённый ответ —
-            # частый случай, и мусор из него доезжал до seen-стора и FINDINGS.md.
-            "findings": salvaged,
-            "_partial": True,  # ответ был усечён; findings спасены частично
-        }
-    return None
+            partial = True
+            continue
+        try:
+            json.dumps(row, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except ValueError:
+            partial = True
+            continue
+        if validate_review:
+            if not valid_review_finding(row):
+                partial = True
+                continue
+            row = {k: row[k] for k in (*_REQUIRED_REVIEW_TEXT, *_OPTIONAL_REVIEW_TEXT,
+                                       "lines", "relation", "reproduction", "objection")
+                   if k in row and type(row[k]) in (str, int)}
+            if files is not None:
+                quote = row.get("evidence", "").strip()
+                if not quote or not any(quote in (line.strip() for line in body.splitlines())
+                                        for body in sources.get(row["file"], [])):
+                    row["verification"] = "unverified"
+                    row["reason"] = "unknown_path" if row["file"] not in sources else "missing_evidence"
+                    partial = True
+                if row["file"] in changes:
+                    line = re.search(r"\d{1,9}", str(row.get("lines", "")))
+                    if line and any(a <= int(line[0]) <= b for a, b in changes[row["file"]]):
+                        row["relation"] = "changed"
+                    elif row.get("relation") not in ("related", "preexisting"):
+                        row["relation"] = "unknown"
+        if isinstance(row.get("file"), str) and ("\n" in row["file"] or "\r" in row["file"]):
+            partial = True
+        out["findings"].append(_normalize_file_field(row) if files is None else row)
+    if data["findings"] and not out["findings"]:
+        return None
+    if partial:
+        out["_partial"] = True
+    return out
 
 
 def main() -> int:
@@ -1028,7 +1160,7 @@ def main() -> int:
             print(f"[{alias}] No changed files matching code-review filter — nothing to review", file=sys.stderr)
             return 0
         try:
-            target_rel = repo_root.relative_to(VSC_ROOT).as_posix()
+            target_rel = repo_root.relative_to(VSC_ROOT).as_posix() if config.INTEGRATED else repo_root.name
         except ValueError:
             target_rel = repo_root.name
         diff_suffix = f"--diff-{base_ref}" if base_ref else "--diff"
@@ -1070,15 +1202,7 @@ def main() -> int:
         review_dir, review_name = target, Path(target_rel).name
         files = collect_files(target)
         if part_m > 1:
-            n_files = len(files)
-            size = (n_files + part_m - 1) // part_m
-            start = (part_n - 1) * size
-            end = min(start + size, n_files)
-            files = files[start:end]
-            if not files:
-                print(f"[{alias}] Part {part_n}/{part_m}: files[{start}:{end}] is empty — nothing to review", file=sys.stderr)
-                return 0
-            print(f"[{alias}] Part {part_n}/{part_m}: files[{start}:{end}]", file=sys.stderr)
+            files = partition(files, part_arg)
         total_chars = sum(len(c) for _, c in files)
         print(f"[{alias}] Collected {len(files)} files from {target_rel}, {total_chars} chars", file=sys.stderr)
         safe_target = log_target_name(target_rel) + part_label
@@ -1127,7 +1251,7 @@ def main() -> int:
     finish_reason = choice.get("finish_reason")
     usage = resp.get("usage", {})
 
-    findings = parse_findings(content, validate_review=True)
+    findings = parse_findings(content, validate_review=True, files=files)
     if findings is None and isinstance(content, str) and content:
         print(f"[{alias}] WARNING: ответ не разобран ({len(content)} символов) — "
               f"находки потеряны, сырой текст в raw_content лога", file=sys.stderr)

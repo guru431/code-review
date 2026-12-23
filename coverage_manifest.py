@@ -44,6 +44,9 @@ def project_manifest(entry: dict) -> dict:
     slices: dict = {}
     for part_n, rec in sorted(cov["parts"].items(), key=lambda kv: int(kv[0])):
         proof = {"part": int(part_n), "date": rec["date"]}
+        for key in ("project_root_hash", "review_output"):
+            if key in entry:
+                proof[key] = entry[key]
         if rec.get("raw_file"):
             proof["raw_file"] = rec["raw_file"]
         if rec.get("review_input"):
@@ -69,6 +72,9 @@ def project_manifest(entry: dict) -> dict:
     return {
         "sig": entry.get("sig"),
         "parts": {"reviewed": len(cov["parts"]), "total": entry.get("n_parts", 0)},
+        "missing": [r for i, labels in entry.get("planned", {}).items()
+                    if i not in cov["parts"] for r in labels],
+        "previous": len(entry.get("carried_files", {})),
         "files_total": cov.get("files_total", 0),
         "files": files,
     }
@@ -88,6 +94,14 @@ def run_manifest(state: dict, date: str, provider: str, status: str,
             p["skipped"] = state["skipped"][name]
         if name in (state.get("errors") or {}):
             p["error"] = state["errors"][name]
+        p["known"] = entry is not None or p.get("skipped") == "no production files"
+        p.setdefault("missing", [])
+        p.setdefault("previous", 0)
+        p["reviewed_now"] = len(p["files"]) - p["previous"]
+        p["started"] = (entry or {}).get("parts_started", 0)
+        p["status"] = ("skipped" if "skipped" in p else "error" if "error" in p
+                       else "pending" if name in remaining else "done")
+        p["stats"] = (entry or {}).get("stats", {})
         projects[name] = p
         parts_reviewed += p["parts"]["reviewed"]
         parts_total += p["parts"]["total"]
@@ -101,7 +115,7 @@ def run_manifest(state: dict, date: str, provider: str, status: str,
         "date": date,
         "provider": provider,
         "status": status,
-        "complete": status == "done" and not remaining and not incomplete,
+        "complete": status == "done" and not remaining and not incomplete and files_reviewed > 0,
         "parts": {"reviewed": parts_reviewed, "total": parts_total},
         "files_reviewed": files_reviewed,
         "not_reviewed": list(remaining),

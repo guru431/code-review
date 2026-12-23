@@ -9,7 +9,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from crutils import atomic_write_text
-from review_config import INTEGRATED, PATTERNS_DIR, SKILL_CATALOG
+from patterns import store, signatures
+from review_config import INTEGRATED, PATTERNS_DIR, SKILL_CATALOG, tr
 
 SEED = Path(__file__).resolve().parent / "seed" / "CATALOG.md"
 _HEADER = re.compile(r"^###\s+(AP-\d+)\s+·\s+(.+?)\s+\[([^\]]+)\]\s+\[(P[123])\]\s*$", re.M)
@@ -25,6 +26,8 @@ def _parse_fields(body: str) -> dict:
         m = _FIELD_START.match(line)
         if m:
             cur = m.group(1).lower()
+            if cur in fields:
+                raise ValueError(f"Duplicate rule field {cur}")
             fields[cur] = m.group(2).strip()
         elif cur and line.strip() and not line.startswith(("###", "## ")):
             fields[cur] = (fields[cur] + " " + line.strip()).strip()
@@ -49,6 +52,7 @@ def parse_catalog(md: str) -> list[dict]:
             "id": h.group(1), "title": h.group(2).strip(),
             "platforms": [p.strip() for p in h.group(3).split(",") if p.strip()],
             "severity": h.group(4), "freq": freq,
+            "directories": int(f.get("directories", "0")) if f.get("directories", "0").isdigit() else 0,
             "symptom": f.get("symptom", ""), "detect": f.get("detect", ""),
             "avoid": f.get("avoid", ""),
             "status": (f.get("status") or default_status).split()[0].lower(),
@@ -57,6 +61,28 @@ def parse_catalog(md: str) -> list[dict]:
             "links": [x.strip() for x in f.get("links", "").split(",") if x.strip()],
         })
     return pats
+
+
+def gate_violations(md):
+    pats = parse_catalog(md)
+    errors, ids = [], set()
+    for line in md.splitlines():
+        if (line.startswith("### ") or re.match(r"^#+\s+AP-", line)) and not _HEADER.fullmatch(line):
+            errors.append(f"Invalid heading: {line[:80]}")
+    for p in pats:
+        ident, fr = p["id"], p["freq"]
+        if ident in ids:
+            errors.append(f"{ident}: duplicate ID")
+        ids.add(ident)
+        if not all(p[k] for k in ("detect", "avoid", "symptom", "platforms")):
+            errors.append(f"{ident}: missing fields")
+        if (p["status"] not in ("hypothesis", "verified")
+                or (p["status"] == "verified" and not fr["fixed"])
+                or (fr["projects"] < 2 and p["directories"] < 3)
+                or fr["findings"] < max(2, fr["projects"], p["directories"])
+                or (not fr["fixed"] and fr["models"] < 2)):
+            errors.append(f"{ident}: insufficient evidence")
+    return errors
 
 
 def _score(p: dict) -> float:
@@ -90,7 +116,7 @@ def to_known_antipatterns(patterns: list[dict], budget: int = 12000) -> str:
         if p["counterexample"]:
             line += f" | exception {_trim_detect(p['counterexample'], 160)}"
         if len(head) + len("\n".join(lines + [line])) + 1 > budget:
-            break
+            continue
         lines.append(line)
     return head + "\n".join(lines) + "\n" if lines else ""
 
@@ -127,22 +153,39 @@ def initialize_catalog(catalog_md: Path) -> None:
 
 
 def build(catalog_md: Path, out_dir: Path) -> None:
-    pats = parse_catalog(Path(catalog_md).read_text(encoding="utf-8"))
+    md = Path(catalog_md).read_text(encoding="utf-8")
+    errors = gate_violations(md)
+    if errors:
+        raise ValueError(", ".join(errors))
+    pats = parse_catalog(md)
     if not pats:
         raise ValueError("Catalog has no recognizable AP entries")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    inactive = set(store.load(out_dir / "inactive.json", []))
+    for p in pats:
+        if p["id"] in inactive:
+            p["status"] = "inactive"
+    orphans = set(signatures.load_signatures(out_dir / "data/catalog_signatures.json")) - {p["id"] for p in pats}
+    if orphans:
+        print(f"Reserved IDs without rules: {sorted(orphans)}. Inspect signatures before removal.", file=sys.stderr)
+    checklist = to_known_antipatterns(pats)
+    omitted = sum(p["status"] == "verified" and f"[{p['id']} ·" not in checklist for p in pats)
+    if omitted:
+        print(f"Rules over prompt budget: {omitted}", file=sys.stderr)
     atomic_write_text(out_dir / "catalog.json", json.dumps({"patterns": pats}, ensure_ascii=False, indent=2))
-    atomic_write_text(out_dir / "known-antipatterns.md", to_known_antipatterns(pats))
+    atomic_write_text(out_dir / "known-antipatterns.md", checklist)
     export_skill_catalog(pats)
-    print(f"Built {len(pats)} patterns in {out_dir}", file=sys.stderr)
+    print(tr(f"Built {len(pats)} patterns in {out_dir}", f"Собрано правил {len(pats)} в {out_dir}"), file=sys.stderr)
 
 
 def main(argv=None) -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args(argv)
+    argparse.ArgumentParser(prog="review.py patterns build",
+        description=tr(__doc__, "Проверить правила и записать локальный список без обращения к модели.")).parse_args(argv)
     catalog = PATTERNS_DIR / "CATALOG.md"
-    initialize_catalog(catalog)
-    build(catalog, PATTERNS_DIR)
+    with store.transaction(PATTERNS_DIR, [PATTERNS_DIR / "catalog.json", PATTERNS_DIR / "known-antipatterns.md"]):
+        initialize_catalog(catalog)
+        build(catalog, PATTERNS_DIR)
     return 0
 
 

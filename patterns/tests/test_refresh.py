@@ -54,6 +54,7 @@ def _patch_main(monkeypatch, tmp_path, tg_rc=0):
         sent.append(text)
         return not tg_rc
 
+    monkeypatch.setattr(refresh, "INTEGRATED", True)
     monkeypatch.setattr(refresh, "notify", fake_send)
     return sent
 

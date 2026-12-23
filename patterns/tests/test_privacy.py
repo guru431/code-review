@@ -17,8 +17,8 @@ def _fingerprint(path):
 def _log(logs, name, root, findings, *, scheduled=False):
     obj = {
         "target": "same",
-        "alias": "default",
-        "parsed": {"findings": [{"file": f"local/{i}.py", "description": description}
+        "alias": "default", "timestamp": "2026-03-10T00:00:00",
+        "parsed": {"findings": [{"file": f"local/{i}.py", "description": description, "suggestion": "fix"}
                                 for i, description in enumerate(findings)]},
     }
     if root:
@@ -43,6 +43,12 @@ def _registry(tmp_path, monkeypatch, entries):
 
 
 def test_opted_in_checkout_only_and_no_private_metadata(tmp_path, monkeypatch):
+    from datetime import datetime
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 3, 11)
+    monkeypatch.setattr(extract, "datetime", Clock)
     good = tmp_path / "one" / "same"
     private = tmp_path / "two" / "same"
     unregistered = tmp_path / "three" / "same"
@@ -86,7 +92,7 @@ def test_opted_in_checkout_only_and_no_private_metadata(tmp_path, monkeypatch):
     assert "excluded" not in requests[0] and "local/" not in requests[0]
     assert "first" in requests[0] and "fifth" in requests[0]
     assert sensitive not in requests[0]
-    assert "One issue" in signatures.load_signatures(signatures.CANDIDATE_SIG)
+    assert next(iter(signatures.load_signatures(signatures.CANDIDATE_SIG))).startswith("candidate-")
     assert autopromote.parse_candidates(refresh.CANDIDATES_MD.read_text(encoding="utf-8"))[0]["detect"] == "Test condition"
     entries["duplicate"] = {"path": str(good), "privacy": "private"}
     _registry(tmp_path, monkeypatch, entries)
@@ -126,7 +132,7 @@ def test_git_history_read_is_scoped_to_eligible_checkouts(tmp_path, monkeypatch)
     monkeypatch.setattr(extract.subprocess, "run", fake_git)
     corpus = extract.build_fixed_corpus()
     assert len(seen) == 1 and seen[0][2] == str(good)
-    assert seen[0][-2:] == ["--", "FINDINGS.md"]
+    assert seen[0][-3:] == ["--", "FINDINGS.md", "FINDINGS-archive.md"]
     assert len(corpus) == 1 and corpus[0]["project"] == "example"
     assert sensitive not in corpus[0]["title"] and sensitive not in corpus[0]["text"]
 

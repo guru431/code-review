@@ -82,7 +82,7 @@ def test_promoted_places_always_pass_catalog_gate(places):
 
 def test_rotated_findings_do_not_invent_directories_from_projects():
     d = ap.decide(dict(CAND, projects=1), _g(), GOOD, [], set())
-    assert d["action"] == "pending" and "locations=0 projects=1" in d["reason"]
+    assert d["action"] == "pending" and "locations=0 projects=0" in d["reason"]
 
 
 def test_project_groups_folds_subprojects(tmp_path):
@@ -184,8 +184,8 @@ def _setup(tmp_path, monkeypatch, findings, cand_sig):
     sig.save_signatures(tmp_path / "cat.json", {"AP-002": ["old"]})
     sig.save_signatures(tmp_path / "cand.json", cand_sig)
     monkeypatch.setattr(ap.extract, "collect", lambda logs_dir, since, **kwargs: findings)
-    monkeypatch.setattr(ap.extract, "build_fixed_corpus", lambda: [
-        {"source": "findings-git", "project": "sample", "title": "запись без tmp", "text": "write_text без tmp os.replace"},
+    monkeypatch.setattr(ap.extract, "build_fixed_corpus", lambda since: [
+        {"source": "incident", "project": "sample", "title": "запись без tmp", "text": "write_text без tmp os.replace"},
         {"source": "findings-git", "project": "private1", "title": "секрет", "text": "write_text без tmp секрет"},
         {"source": "feedback", "project": "global", "title": "f", "text": "write_text без tmp"}]
         + [{"source": "incident", "project": "tools", "title": "t", "text": f"посторонний инцидент {i}"}
@@ -225,7 +225,7 @@ def test_main_promotes_rejects_and_keeps_pending(tmp_path, monkeypatch):
                 verdicts.append(dict(GOOD, id=f"C{n}", generalizable=False, reason="одна опечатка"))
             else:
                 verdicts.append(dict(GOOD, id=f"C{n}", reason="ждём"))
-        return "Вот ответ: " + json.dumps({"verdicts": verdicts}, ensure_ascii=False) + " конец"
+        return json.dumps({"verdicts": verdicts}, ensure_ascii=False)
 
     assert ap.main([], llm=fake_llm) == 0
     assert len(prompts) == 1
@@ -262,7 +262,7 @@ def test_main_hints_nearest_catalog_pattern(tmp_path, monkeypatch):
             "**Detect:** write_text без tmp и os.replace\n**Avoid:** a\n**Example:** x.py:1\n**Links:**\n")
     (tmp_path / "CATALOG.md").write_text(CATALOG.replace("\n## bash", near + noise + "\n## bash"), encoding="utf-8")
     prompts = []
-    assert ap.main([], llm=lambda p, t=600: prompts.append(p) or '{"verdicts": []}') == 0
+    assert ap.main([], llm=lambda p, t=600: prompts.append(p) or '{"verdicts": []}') == 1
     blocks = {b.split("\n", 1)[0]: b for b in prompts[0].split("=== C")[1:]}
     atomic = next(b for t, b in blocks.items() if "Атомарная запись" in t)
     other = next(b for t, b in blocks.items() if "Нет timeout" in t)

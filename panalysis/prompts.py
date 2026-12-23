@@ -1,6 +1,8 @@
 """Project analysis prompts and safe source delimiters."""
 
 import re
+from crutils import mask_secrets
+from source_chunks import slice_info
 
 from review_config import INTEGRATED
 
@@ -52,7 +54,11 @@ def build_analysis_user_message(files, intent: str, project_label: str, sunset: 
     parts = [f"Project intent for {project_label}:\n", fenced(intent or "(unavailable)"),
              f"\n\nSource files for {project_label}:\n"]
     for rel, content in files:
-        parts.append(f"\n===== FILE: {rel} =====\n{fenced(content)}\n")
+        note = ""
+        if info := slice_info(rel):
+            rel, start, end, total, _, line = info
+            note = f"Slice {start}:{end}/{total}. Use original line numbers starting at {line}.\n"
+        parts.append(f"\n===== FILE: {rel} =====\n{note}{fenced(mask_secrets(content))}\n")
     if sunset:
         parts.append("\nThis project is being retired. Omit feature proposals.\n")
     parts.append("\nReturn the project analysis as JSON.")

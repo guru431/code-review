@@ -1,0 +1,14 @@
+[
+  {
+    "rule": "AP-001",
+    "defect": "with open(path, 'w') as stream: json.dump(data, stream)",
+    "correct": "stage.write_text(json.dumps(data), encoding='utf-8'); stage.replace(path)",
+    "ratings": {"CATALOG.md": {"defect": true, "correct": false}}
+  },
+  {
+    "rule": "AP-002",
+    "defect": "view.items = await lookup(query)",
+    "correct": "const rows = await lookup(query); if (id === current) view.items = rows",
+    "ratings": {}
+  }
+]

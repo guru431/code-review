@@ -139,6 +139,7 @@ def test_denylist_collapses_mass_closures(tmp_path, monkeypatch):
     assert crm._archive_wontfix_titles(tmp_path) == [
         "точечный отказ [P3] — 2026-10-08 — так задумано",
         "записей: 3 — 2026-10-07 — шпаргалка, не исполняется",
+        *[f"p/a{i}.py: находка {i} [P2]" for i in range(3)],
         "ещё отказ [P2] — 2026-09-02 — другое"]
 
 

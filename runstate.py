@@ -1,5 +1,7 @@
 """Resumable batch state. Callers supply timestamps for deterministic scheduling."""
 import hashlib
+import uuid
+from review_config import strict_json
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,7 +35,7 @@ def weekend_deadline(started_ts: float) -> float:
 
 def new_run(provider: str, run_date: str, queue: list[str], now: float) -> dict:
     return {
-        "run_id": f"{provider}_{run_date}",
+        "run_id": f"{provider}_{run_date}_{uuid.uuid4().hex}",
         "provider": provider,
         "status": "running",
         "started_ts": now,
@@ -50,12 +52,49 @@ def new_run(provider: str, run_date: str, queue: list[str], now: float) -> dict:
 
 
 def load_run(path: Path) -> dict | None:
-    if not path.exists():
-        return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        state = strict_json(path.read_text(encoding="utf-8"))
+        queue = state["queue"]
+        if (not isinstance(queue, list) or not all(isinstance(n, str) for n in queue)
+                or len(queue) != len(set(queue)) or not isinstance(state["completed"], list)
+                or state["status"] not in {"paused", "running", "capped", "done", "abandoned"}
+                or not all(isinstance(state[k], str) for k in ("run_id", "provider"))
+                or any(type(state[k]) not in (int, float)
+                       for k in ("started_ts", "heartbeat_ts", "deadline_ts", "paused_until_ts"))
+                or not set(state["completed"]).issubset(queue)
+                or len(state["completed"]) != len(set(state["completed"]))
+                or not isinstance(state.get("repair_baseline", {}), dict)
+                or any(not isinstance(state[k], dict) or set(state[k]).difference(queue)
+                       for k in ("errors", "projects", "skipped"))):
+            raise ValueError()
+        for p in state["projects"].values():
+            done = p["done_parts"]
+            if (not isinstance(p["stats"], dict) or not isinstance(done, list)
+                    or not isinstance(p.get("sig"), str)
+                    or any(type(n) not in (int, float) or n < 0 for n in p["stats"].values())
+                    or not isinstance(p.get("carried_files", {}), dict)
+                    or not isinstance(p.get("unanswered", {}), dict)
+                    or type(p["n_parts"]) is not int or p["n_parts"] < 0
+                    or len(done) != len(set(done))
+                    or any(type(i) is not int or not 1 <= i <= p["n_parts"] for i in done)):
+                raise ValueError()
+            if "coverage" in p:
+                cov = p["coverage"]
+                if (type(cov["files_total"]) is not int or cov["files_total"] < 0
+                        or not isinstance(cov["parts"], dict)):
+                    raise ValueError()
+                for number, item in cov["parts"].items():
+                    if (not number.isdecimal() or int(number) not in done
+                            or not isinstance(item["files"], dict) or not isinstance(item["date"], str)):
+                        raise ValueError()
+        for records in state.get("repair_baseline", {}).values():
+            if not isinstance(records, dict) or not all(isinstance(rec, dict) for rec in records.values()):
+                raise ValueError()
+        return state
+    except FileNotFoundError:
         return None
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"Invalid checkpoint {path}. Restore it or select a fresh --home.") from exc
 
 
 def save_run(path: Path, state: dict) -> None:
@@ -106,9 +145,11 @@ def project_entry(state: dict, name: str, sig: str, n_parts: int) -> dict:
 
 def mark_part_done(state: dict, name: str, part_n: int, delta: dict, now: float) -> None:
     p = state["projects"][name]
-    if part_n not in p["done_parts"]:
-        p["done_parts"].append(part_n)
-        p["done_parts"].sort()
+    state["heartbeat_ts"] = now
+    if part_n in p["done_parts"]:
+        return
+    p["done_parts"].append(part_n)
+    p["done_parts"].sort()
     for k, v in delta.items():
         p["stats"][k] = p["stats"].get(k, 0) + v
     p["stats"]["elapsed_s"] = round(p["stats"]["elapsed_s"], 2)

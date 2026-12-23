@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Group eligible review findings into potential catalog entries."""
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -11,10 +12,9 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from crutils import finding_hash, atomic_write_text, mask_secrets
-from patterns import extract
+from patterns import extract, store
 from patterns import signatures as sig
-from review_config import (INTEGRATED, PATTERNS_DIR, STATE_DIR, extract_first_json_object,
-                           llm_call, notify)
+from review_config import INTEGRATED, PATTERNS_DIR, STATE_DIR, llm_call, notify, tr
 
 NEW_THRESHOLD = 5
 CANDIDATES_MD = PATTERNS_DIR / "CANDIDATES.md"
@@ -36,7 +36,7 @@ def _default_llm(prompt, timeout=600):
 
 
 def find_new(findings, dedup_hashes) -> list:
-    return [f for f in findings if finding_hash(f) not in dedup_hashes]
+    return [f for f in findings if sig.observation(f) not in dedup_hashes and finding_hash(f) not in dedup_hashes]
 
 
 def group_by_platform(findings) -> dict:
@@ -47,11 +47,7 @@ def group_by_platform(findings) -> dict:
 
 
 def _parse_synth(text) -> list | None:
-    blob = extract_first_json_object(text) if isinstance(text, str) else None
-    try:
-        data = json.loads(blob) if blob else None
-    except json.JSONDecodeError:
-        return None
+    data = store.response(text)
     if isinstance(data, dict) and isinstance(data.get("candidates"), list):
         return data["candidates"]
     return None
@@ -70,23 +66,29 @@ def synthesize(platform, new_findings, llm=None) -> list | None:
         + 'Respond only with JSON {"candidates":[{"title":"...","detect":"...","member_indices":[0,1]}]}.\n\n'
         + json.dumps(listing, ensure_ascii=False)
     )
-    candidates = _parse_synth(llm(prompt, 600))
+    try:
+        candidates = _parse_synth(llm(prompt, 600))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError):
+        return None
     if candidates is None:
         return None
     out = []
     for c in candidates:
         if not isinstance(c, dict) or not isinstance(c.get("member_indices"), list):
-            continue
+            return None
         idxs = sorted({i for i in c["member_indices"] if type(i) is int and 0 <= i < len(new_findings)})
         if not isinstance(c.get("title"), str) or not isinstance(c.get("detect"), str):
-            continue
+            return None
         title = " ".join(mask_secrets(c["title"]).split())
         detect = " ".join(mask_secrets(c["detect"]).split())
         if len(idxs) < 2 or not title or not detect or "**" in title:
             continue
+        members = sig.member_hashes(idxs, new_findings)
+        if len(members) < 2:
+            continue
         out.append({"platform": platform, "title": title, "detect": detect,
-                    "member_hashes": sig.member_hashes(idxs, new_findings),
-                    "projects": sorted({new_findings[i]["project"] for i in idxs}), "findings": len(idxs)})
+                    "member_hashes": members,
+                    "projects": sorted({new_findings[i]["project"] for i in idxs}), "findings": len(members)})
     return out
 
 
@@ -100,12 +102,15 @@ def existing_candidate_titles(candidates_md) -> set:
 
 def append_candidates(candidates_md, cands) -> int:
     candidates_md = Path(candidates_md)
-    seen = set(existing_candidate_titles(candidates_md))
+    from patterns.autopromote import parse_candidates
+    existing = parse_candidates(candidates_md.read_text(encoding="utf-8")) if candidates_md.exists() else []
+    seen = {(c["title"], c["platform"], c.get("id")) for c in existing}
     fresh = []
     for c in cands:
-        if c["title"] in seen:
+        key = (c["title"], c["platform"], c.get("id"))
+        if key in seen:
             continue
-        seen.add(c["title"])
+        seen.add(key)
         fresh.append(c)
     if not fresh:
         return 0
@@ -117,52 +122,80 @@ def append_candidates(candidates_md, cands) -> int:
     txt = txt.replace("_Пусто._", "").replace("_Empty._", "").rstrip()
     lines = [txt, ""]
     for c in fresh:
-        lines.append(f"- **{c['title']}** [{c['platform']}] [P3] — findings={c['findings']} "
+        identity = f"id={c['id']} " if c.get("id") else ""
+        lines.append(f"- **{c['title']}** [{c['platform']}] [P3] — {identity}findings={c['findings']} "
                      f"projects={len(c['projects'])} models=? fixed=no · detect: {c['detect']}")
     atomic_write_text(candidates_md, "\n".join(lines).rstrip() + "\n")
     return len(fresh)
 
 
 def main(argv=None, llm=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dry-run", action="store_true", help="Show counts without model calls or writes")
-    ap.add_argument("--since", type=int, default=90)
+    ap = argparse.ArgumentParser(prog="review.py patterns refresh",
+        description=tr("Send eligible descriptions to the model and save new candidates.",
+                       "Отправить модели разрешённые описания и сохранить кандидатов."))
+    ap.add_argument("--dry-run", action="store_true", help=tr("Show counts without model calls or writes", "Подсчёт без запросов и записи"))
+    ap.add_argument("--since", type=int, default=90, help=tr("Look back N days (default: 90)", "Период в днях (по умолчанию 90)"))
     args = ap.parse_args(argv)
+    snapshot = extract.snapshot()
     findings = [f for f in extract.collect(extract.LOGS_DIR, args.since, for_mining=True)
                 if extract.allowed(f["project"])]
     dedup = sig.all_hashes(sig.load_signatures(sig.CATALOG_SIG), sig.load_signatures(sig.CANDIDATE_SIG))
     new = find_new(findings, dedup)
+    progress = CANDIDATES_MD.parent / "data/refresh.json"
+    completed = store.load(progress, {})
+    groups = group_by_platform(findings)
+    fingerprints = {platform: hashlib.sha256(json.dumps(sorted(
+        (sig.observation(f), f["model"]) for f in rows)).encode()).hexdigest()
+                    for platform, rows in groups.items()}
     summary = f"findings={len(findings)} new={len(new)} threshold={NEW_THRESHOLD}"
     if args.dry_run:
         print(summary)
         return 0
     _log(summary)
-    if len(new) < NEW_THRESHOLD:
-        _log("Too few new findings to synthesize candidates")
+    if len(new) < NEW_THRESHOLD and not any(completed.get(k) == "pending" for k in fingerprints):
+        _log(tr("Too few new findings to synthesize candidates", "Недостаточно новых замечаний для группировки"))
         return 0
-    cands = []
+    added = 0
     attempted, failed = 0, []
     for platform, fnd in sorted(group_by_platform(new).items()):
+        if completed.get(platform) == fingerprints[platform]:
+            continue
         if len(fnd) >= 2:
             attempted += 1
+            if snapshot != extract.snapshot():
+                raise ValueError("Project permissions changed, restart refresh")
             got = synthesize(platform, fnd, llm=llm)
             if got is None:
                 failed.append(platform)
+                with store.transaction(CANDIDATES_MD.parent, [progress]):
+                    saved = store.load(progress, {})
+                    if saved.get(platform) != fingerprints[platform]:
+                        store.save(progress, {**saved, platform: "pending"})
                 continue
-            cands.extend(got)
-    added = append_candidates(CANDIDATES_MD, cands)
-    csig = sig.load_signatures(sig.CANDIDATE_SIG)
-    for c in cands:
-        # A title may match a candidate from an earlier run. Keep all evidence.
-        csig[c["title"]] = sorted(set(csig.get(c["title"], [])) | set(c["member_hashes"]))
-    sig.save_signatures(sig.CANDIDATE_SIG, csig)
-    msg = f"Pattern mining found {len(new)} new findings and added {added} candidates."
+            members = CANDIDATES_MD.parent / "data/members.json"
+            with store.transaction(CANDIDATES_MD.parent, [CANDIDATES_MD, sig.CANDIDATE_SIG, members, progress]):
+                sources = store.load(members, {})
+                for f in fnd:
+                    source = sources.setdefault(sig.observation(f), {
+                        "root": f.get("project_root_hash"), "project": f["project"], "file": f["file"]})
+                    source["models"] = sorted(set(source.get("models", [])) | {f["model"]})
+                store.save(members, sources)
+                csig = sig.load_signatures(sig.CANDIDATE_SIG)
+                for c in got:
+                    key = c["id"] = sig.stable_id(c)
+                    csig[key] = sorted(set(csig.get(key, [])) | set(c["member_hashes"]))
+                added += append_candidates(CANDIDATES_MD, got)
+                sig.save_signatures(sig.CANDIDATE_SIG, csig)
+                store.save(progress, {**store.load(progress, {}), platform: fingerprints[platform]})
+    msg = tr(f"Pattern mining found {len(new)} new findings and added {added} candidates.",
+             f"Новых замечаний {len(new)}, добавлено кандидатов {added}.")
     if failed:
-        msg += f"\nSynthesis failed for {len(failed)} of {attempted} platforms ({', '.join(failed)})."
+        msg += tr(f"\nSynthesis failed for {len(failed)} of {attempted} platforms ({', '.join(failed)}).",
+                  f"\nНе обработано платформ {len(failed)} из {attempted} ({', '.join(failed)}).")
     _log(msg)
-    if not notify(msg):
+    if INTEGRATED and not notify(msg):
         _log("Notification delivery failed")
-    return 1 if failed and len(failed) == attempted else 0
+    return 1 if failed and len(failed) == attempted else 2 if failed else 0
 
 
 if __name__ == "__main__":

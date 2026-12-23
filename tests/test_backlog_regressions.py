@@ -81,7 +81,7 @@ def test_cleanup_last_closed_entry_preserves_canonical_header(tmp_path):
     path = tmp_path / "FINDINGS.md"
     path.write_text("# Findings\n\n## done\n**Status:** done\n", encoding="utf-8")
     assert crutils.cleanup_findings_md(tmp_path) == 1
-    assert path.read_text(encoding="utf-8") == crutils.findings_header(tmp_path.name)
+    assert path.read_text(encoding="utf-8") == "# Findings\n\n"
 
 
 def test_salvage_recovers_findings_after_unmatched_closing_brace():
@@ -176,7 +176,7 @@ def test_repair_ignores_proof_references_missing_legacy_fields(tmp_path, monkeyp
 def test_pattern_extraction_uses_alias_when_spec_is_not_a_mapping(tmp_path, spec):
     path = tmp_path / "review.json"
     path.write_text(json.dumps({"target": "demo", "spec": spec, "alias": "modelB",
-                               "parsed": {"findings": [{"description": "bug"}]}}))
+                               "parsed": {"findings": [{"file": "a.py", "description": "bug", "suggestion": "fix"}]}}))
     assert extract.parse_log(path)[0]["model"] == "modelB"
 
 
@@ -185,7 +185,7 @@ def test_cron_model_fallback_uses_target_when_project_is_missing(tmp_path, monke
     raw = tmp_path / "code-review-cron_raw"
     raw.mkdir()
     path = raw / "demo-modelB_2026-11-16_p1of1.json"
-    path.write_text(json.dumps({"target": "demo", "parsed": {"findings": [{"description": "bug"}]}}))
+    path.write_text(json.dumps({"target": "demo", "parsed": {"findings": [{"file": "a.py", "description": "bug", "suggestion": "fix"}]}}))
     assert extract.parse_log(path)[0]["model"] == "modelB"
 
 

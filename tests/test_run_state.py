@@ -117,6 +117,7 @@ def test_mark_part_done_is_idempotent():
     rs.mark_part_done(st, "net", 1, {"new": 1}, now=1001.0)
     rs.mark_part_done(st, "net", 1, {"new": 1}, now=1002.0)
     assert st["projects"]["net"]["done_parts"] == [1]
+    assert st["projects"]["net"]["stats"]["new"] == 1
 
 
 def test_mark_part_done_updates_heartbeat():
@@ -147,10 +148,11 @@ def test_load_missing_returns_none(tmp_path):
     assert rs.load_run(tmp_path / "nope.json") is None
 
 
-def test_load_corrupt_returns_none(tmp_path):
+def test_load_corrupt_reports_error(tmp_path):
     p = tmp_path / "run.json"
     p.write_text("{not json", encoding="utf-8")
-    assert rs.load_run(p) is None
+    with pytest.raises(ValueError, match="Invalid checkpoint"):
+        rs.load_run(p)
 
 
 @pytest.mark.parametrize("day,hour,minute,due", [

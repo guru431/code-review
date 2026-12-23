@@ -33,7 +33,11 @@ def remove_candidate(candidates_md_path, title: str) -> bool:
     lines = p.read_text(encoding="utf-8").splitlines()
     # Anchor at the list marker, preserving references in other candidates.
     marker = f"- **{title}**"
-    kept = [ln for ln in lines if not ln.lstrip().startswith(marker)]
+    def selected(line):
+        if title.startswith("candidate-"):
+            return f" — id={title} " in line
+        return line.lstrip().startswith(marker) and " — id=candidate-" not in line
+    kept = [ln for ln in lines if not selected(ln)]
     removed = len(kept) != len(lines)
     if not any(ln.lstrip().startswith("- **") for ln in kept):
         body = [ln for ln in kept if ln.strip() not in ("_Пусто._", "_Empty._")]

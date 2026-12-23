@@ -67,7 +67,8 @@ def test_default_mode_does_not_mark_findings_seen_before_saving_artifacts(tmp_pa
 def test_persist_part_suppresses_false_positive(tmp_path, monkeypatch):
     monkeypatch.setattr(cr, "SEEN_PATH", tmp_path / "seen.json")
     seen = {}
-    delta = cr.persist_part(tmp_path, "proj", [_finding("ключ REDACTED торчит")], seen)
+    delta = cr.persist_part(tmp_path, "proj", [dict(_finding("ключ REDACTED торчит"),
+                                                        category="security", evidence="[REDACTED]")], seen)
     assert delta["total"] == 1
     assert delta["after_suppress"] == 0
     assert delta["new"] == 0
@@ -164,11 +165,11 @@ def test_digest_names_artifact_project_on_its_own_line(monkeypatch):
     state["projects"]["proj"] = {"stats": {**stats, "P2": 1}}
     cr.send_telegram_digest(state, None, [])
     msg = sent[0]
-    assert "P1=0 P2=1 P3=0 new findings" in msg
+    assert "P1=2 P2=1 P3=1 new findings" in msg
     assert "sample: 3 новых (P1=2 P2=0 P3=1), в FINDINGS не пишутся" in msg
 
 
-def test_review_project_skips_done_parts(tmp_path, monkeypatch):
+def test_review_project_rechecks_done_parts_without_proof(tmp_path, monkeypatch):
     files = [(f"f{i}.py", "x" * 200_000) for i in range(3)]
     monkeypatch.setattr(cr.crm, "collect_files", lambda p: files)
     monkeypatch.setattr(cr.crm, "effective_system_prompt", lambda p, n, f: "sys")
@@ -191,8 +192,8 @@ def test_review_project_skips_done_parts(tmp_path, monkeypatch):
 
     cr.review_project("proj", tmp_path, {}, state)
 
-    assert len(seen_parts) == 1
-    assert "part 3/3" in seen_parts[0]
+    assert len(seen_parts) == 3
+    assert "part 3/3" in seen_parts[-1]
 
 
 def test_review_project_propagates_ratelimited(tmp_path, monkeypatch):
@@ -346,7 +347,7 @@ def test_unanswered_part_dump_goes_to_raw_dir(tmp_path, monkeypatch):
     dump_path = next(raw.glob("proj_2026-10-24_p1of1_*.unanswered.json"))
     dump = json.loads(dump_path.read_text(encoding="utf-8"))
     assert dump["usage"] == {"completion_tokens": 7}
-    assert dump["reasoning_tail"] == "<tool_call>" and dump["finish_reason"] == "stop"
+    assert dump["reasoning_tail"] == "" and dump["finish_reason"] == "stop"
     assert dump["provider"] == "gateway" and dump["timestamp"]
 
 

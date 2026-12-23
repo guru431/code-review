@@ -1,4 +1,5 @@
 """Deduplicate exact matches independently from semantic verification."""
+import hashlib
 import json
 from pathlib import Path
 
@@ -10,11 +11,28 @@ CATALOG_SIG = DATA_DIR / "catalog_signatures.json"
 CANDIDATE_SIG = DATA_DIR / "candidate_signatures.json"
 
 
+def candidate_id(candidate):
+    return candidate.get("id") or candidate["title"]
+
+
+def stable_id(candidate):
+    fields = [candidate[k] for k in ("platform", "title", "detect")]
+    return "candidate-" + hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:20]
+
+
+def observation(f):
+    root = f.get("project_root_hash") or f.get("project")
+    key = finding_hash(f)
+    if not root:
+        return key
+    return hashlib.sha256(f"{root}:{key}:{f.get('line')}".encode()).hexdigest()[:24]
+
+
 def member_hashes(member_ids, findings) -> list[str]:
     out = set()
     for i in member_ids:
         if type(i) is int and 0 <= i < len(findings):
-            out.add(finding_hash(findings[i]))
+            out.add(observation(findings[i]))
     return sorted(out)
 
 

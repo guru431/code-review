@@ -5,13 +5,14 @@ from pathlib import Path
 from crutils import _state_rmw_lock, filter_seen, finding_hash, load_seen, save_seen
 
 
-def register_seen(findings: list[dict], seen: dict, project: str, now: float) -> None:
+def register_seen(findings: list[dict], seen: dict, project: str, now: float, *, sig=None, rejected=False) -> None:
     """Use the same category or dimension as the shared finding hash."""
     for f in findings:
         seen[f"{project}:{finding_hash(f)}"] = {
             "ts": now, "project": project, "file": f.get("file"),
             "kind": f.get("category") or f.get("dimension"),
-            "sev": f.get("severity"),
+            "sev": f.get("severity"), "sig": sig,
+            "verdict": "rejected" if rejected else f.get("verification", "accepted"),
         }
 
 

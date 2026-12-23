@@ -7,7 +7,7 @@ BLACKLIST = re.compile(
     r"(unit[- ]?тест|добав(ить|ьте)\s+тест|test coverage|покрыти[ея]\s+тест|"
     r"логирован|logging|дашборд|dashboard|ci/?cd|конвейер\s+ci|"
     r"монитор(инг|)|документац|типизац|type hints|рефактор\w*\s+для\s+чистот|"
-    r"unit[- ]?tests?|add tests?|monitoring|documentation|raci|\btco\b|user stor)",
+    r"unit[- ]?tests?|add tests?|monitoring|documentation|\braci\b|\btco\b|user stor)",
     re.IGNORECASE,
 )
 

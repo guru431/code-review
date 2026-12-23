@@ -270,7 +270,7 @@ def test_directory_analysis_write_is_explicit_and_deduplicated(tmp_path, monkeyp
     assert pa.main(args) == 0
     assert "[unverified]" in (project / "FINDINGS.md").read_text(encoding="utf-8")
     assert "Export CSV" in (project / "IDEAS.md").read_text(encoding="utf-8")
-    page = pa.WIKI_PROJECTS / project.name / f"architecture-audit-{pa.DATE}.md"
+    page = pa.WIKI_PROJECTS / f"{project.name}-{pa.project_root_hash(project)[:16]}" / f"architecture-audit-{pa.DATE}.md"
     assert "Separate the cache" in page.read_text(encoding="utf-8")
     assert len(json.loads(capsys.readouterr().out)["findings"]) == 3
     assert pa.main(args) == 0

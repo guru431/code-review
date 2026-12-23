@@ -1,7 +1,9 @@
 """Analyze the project and re-check logic findings with a skeptical prompt."""
 import json
+import review_config as config
+from crutils import mask_secrets, mask_structure
+from source_chunks import source_path, slice_info
 import re
-import sys
 from importlib import import_module
 
 from panalysis.prompts import SYSTEM_PROMPT_ANALYSIS, build_analysis_user_message, fenced
@@ -30,7 +32,7 @@ class IncompleteAnalysis(ValueError):
 def _load_complete_json(content: str):
     text = content.strip()
     fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
-    return json.loads(fenced.group(1) if fenced else text)
+    return config.strict_json(fenced.group(1) if fenced else text)
 
 
 def _complete_response(content: str, finish_reason) -> dict:
@@ -45,7 +47,7 @@ def _complete_response(content: str, finish_reason) -> dict:
         fail("unparseable or partial analysis response")
     try:
         raw = _load_complete_json(content)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError):
         fail("analysis response is not a complete JSON object")
     if not isinstance(raw, dict) or not isinstance(raw.get("findings"), list):
         fail("analysis response requires a findings list")
@@ -78,14 +80,23 @@ def verification_note(analysis_alias: str = DEFAULT_ALIAS,
     return f"analysis via {analysis_alias}, verification via {verify_alias}"
 
 
+def analysis_messages(files, intent, project_label, sunset, project_dir=None, project_name=None):
+    user = build_analysis_user_message(files, intent, project_label, sunset)
+    system = SYSTEM_PROMPT_ANALYSIS + crm._load_adjudication_denylist(
+        project_dir, project_name if INTEGRATED else None,
+        include_ideas=True, files=[source_path(r) for r, _ in files])
+    if getattr(config, "documents", []) or getattr(config, "test_files", []):
+        system += ("Compare requirements across languages, implementation and available tests. "
+                   "Add requirements: [{document, section, quote, file, lines, test, conclusion}]. "
+                   "Use matches, differs or insufficient as conclusion. Cite only supplied material.")
+    return system, crm.PreparedMessage(user)
+
+
 def analyze_glm(files: list, intent: str, project_label: str, sunset: bool,
                 alias: str = DEFAULT_ALIAS, project_dir=None, project_name: str | None = None) -> dict:
     """Analyze one part with the configured model and relevant prior decisions."""
     spec = crm.MODELS[alias]
-    user = build_analysis_user_message(files, intent, project_label, sunset)
-    system = SYSTEM_PROMPT_ANALYSIS + crm._load_adjudication_denylist(
-        project_dir, project_name if INTEGRATED else None,
-        include_ideas=True, files=[r for r, _ in files])
+    system, user = analysis_messages(files, intent, project_label, sunset, project_dir, project_name)
     result = crm.call_gateway(spec, system, user, key_name=GATEWAY_KEY)
     try:
         choice = result["response"]["choices"][0]
@@ -94,63 +105,113 @@ def analyze_glm(files: list, intent: str, project_label: str, sunset: bool,
         raise IncompleteAnalysis("invalid gateway response envelope") from error
     if not isinstance(content, str):
         raise IncompleteAnalysis("analysis content must be a string", choice.get("finish_reason"))
-    return _complete_response(content, choice.get("finish_reason"))
+    session = getattr(config, "session", None)
+    if session:
+        part = int(project_label.rsplit(" ", 1)[-1].split("/")[0])
+        session.add_reply(project_name, part, {"partial": True, "raw_content": content})
+    try:
+        parsed = _complete_response(content, choice.get("finish_reason"))
+    except IncompleteAnalysis as error:
+        rescued = crm.parse_findings(content)
+        if rescued and rescued.get("_partial"):
+            valid = []
+            for item in rescued.get("findings", []):
+                try:
+                    valid.extend(_complete_response(json.dumps({"findings": [item]}), "stop")["findings"])
+                except IncompleteAnalysis:
+                    continue
+            error.diagnostic["recovered"] = mask_structure(valid)
+        raise
+    submitted = dict(files)
+    for row in parsed["findings"]:
+        if row["file"] in submitted and (info := slice_info(row["file"])):
+            row["file"] = info[0]
+            row["lines"] = re.sub(r"\d{1,9}", lambda m: str(int(m[0]) + info[-1] - 1), row["lines"])
+    if "requirements" in parsed:
+        allowed = {source_path(k) for k in submitted}
+        checks = []
+        for obj in parsed["requirements"]:
+            if not isinstance(obj, dict):
+                continue
+            check = {k: obj.get(k, "") for k in
+                     ("document", "section", "quote", "file", "lines", "test", "conclusion")
+                     if isinstance(obj.get(k, ""), str)}
+            if (not check.get("quote") or check["quote"] not in intent or check.get("file") not in allowed
+                    or not check.get("document") or check["document"] not in intent
+                    or not check.get("section") or check["section"] not in intent
+                    or check.get("test") not in getattr(config, "test_files", [])
+                    or check.get("conclusion") not in ("matches", "differs", "insufficient")):
+                check["conclusion"] = "insufficient"
+            checks.append(check)
+        parsed["requirements"] = checks
+    if session:
+        session.replies[-1].update(complete=True, findings=mask_structure(parsed["findings"]))
+    return mask_structure(parsed)
+
+
+VERIFY_CHARS = 12000
 
 
 def _source_fragment(sources, file_rel, lines, radius: int = 50) -> str:
-    """Look up a unique match in the submitted sources. Never read model paths."""
-    if not sources or not file_rel or str(file_rel).strip() in ("", "-"):
+    """Bound even hostile ranges or very long lines. Never read a model-supplied path."""
+    if not sources or file_rel not in sources:
         return ""
-    try:
-        rel = str(file_rel).replace("\\", "/").lstrip("/")
-        src = sources.get(rel)
-        if src is None:
-            hits = [v for k, v in sources.items()
-                    if k.endswith("/" + rel) or rel.endswith("/" + k)]
-            src = hits[0] if len(hits) == 1 else None
-        if src is None:
-            return ""
-        all_lines = src.splitlines()
-        # Include all ranges when a finding cites multiple lines.
-        nums = [int(x) for x in re.findall(r"\d+", str(lines or ""))]
-        lo = min(nums) if nums else 1
-        hi = max(nums) if nums else lo
-        start = max(1, lo - radius)
-        end = min(len(all_lines), hi + radius)
-        return "\n".join(f"{i}: {all_lines[i - 1]}" for i in range(start, end + 1))
-    except Exception:
+    body = mask_secrets(sources[file_rel]).splitlines()
+    nums = [int(x) for x in re.findall(r"\d{1,9}", str(lines or ""))] or [1]
+    if not body or min(nums) < 1 or max(nums) > len(body):
         return ""
+    windows = sorted({min(nums), max(nums)})
+    budget = (VERIFY_CHARS - 64) // len(windows)
+    out, last = [], 0
+    for center in windows:
+        start = max(last + 1, center - radius)
+        end = min(len(body), center + radius)
+        if start > end:
+            continue
+        if last and start > last + 1:
+            out.append("[…]")
+        size = max(32, budget // (end - start + 1) - 16)
+        for i in range(start, end + 1):
+            line = body[i-1]
+            out.append(f"{i}: {line[:size]}" + (" […]" if len(line) > size else ""))
+        last = end
+    return "\n".join(out)[:VERIFY_CHARS]
 
 
 def verify_logic(logic_findings: list, alias: str = VERIFY_ALIAS,
-                 sources: dict | None = None) -> list[dict]:
-    """Keep malformed verdicts as unverified and defer those blocked by quotas."""
-    spec = crm.MODELS[alias]
-    verdicts: list[dict] = []
+                 sources: dict | None = None, intent="") -> list[dict]:
+    spec = dict(crm.MODELS[alias])
+    if getattr(config, "verify_model", None):
+        spec["role"] = config.verify_model
+    verdicts = []
     for i, f in enumerate(logic_findings):
-        msg = "Finding:\n" + fenced(json.dumps(f, ensure_ascii=False))
         frag = _source_fragment(sources, f.get("file"), f.get("lines"))
-        if frag:
-            msg += "\nSource excerpt:\n" + fenced(frag)
+        unknown = {"real": True, "unverified": True}
+        if not frag:
+            verdicts.append({**unknown, "reason": "missing_source"})
+            continue
+        msg = "Finding:\n" + fenced(json.dumps(mask_structure(f), ensure_ascii=False))
+        msg += "\nSource excerpt:\n" + fenced(frag)
+        if intent:
+            msg += "\nProject intent:\n" + fenced(intent[:4000])
         try:
-            result = crm.call_gateway(spec, VERIFY_SYSTEM, msg, key_name=GATEWAY_KEY)
+            result = crm.call_gateway(spec, VERIFY_SYSTEM, crm.PreparedMessage(msg), key_name=GATEWAY_KEY)
             choice = result["response"]["choices"][0]
             content = choice["message"].get("content")
             parsed = (_load_complete_json(content)
                       if choice.get("finish_reason") == "stop" and isinstance(content, str) else None)
             real = parsed.get("real") if isinstance(parsed, dict) else None
-            if isinstance(real, bool):
-                verdicts.append({"real": real})
+            reason = parsed.get("reason") if isinstance(parsed, dict) else None
+            if isinstance(real, bool) and isinstance(reason, str) and reason.strip():
+                verdicts.append({"real": real, "reason": mask_secrets(reason)})
             else:
-                verdicts.append({"real": True, "unverified": True})
-        except crm.RateLimited as e:
-            left = len(logic_findings) - i
-            print(f"[verify] rate limit, {left} verdicts pending "
-                  f"(retry_after={e.retry_after})", file=sys.stderr)
-            verdicts.extend({"pending": True, "rate_limited": True} for _ in range(left))
+                verdicts.append({**unknown, "reason": "invalid_verdict"})
+        except (crm.RateLimited, OSError) as exc:
+            verdicts.extend({"pending": True, "reason": type(exc).__name__}
+                            for _ in logic_findings[i:])
             break
-        except Exception:
-            verdicts.append({"real": True, "unverified": True})
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            verdicts.append({**unknown, "reason": "invalid_response"})
     return verdicts
 
 
@@ -162,6 +223,10 @@ def merge_verdicts(logic_findings: list, verdicts: list) -> list[dict]:
         if v.get("real") is True:
             if v.get("unverified"):
                 f["verification"] = "unverified"
+            else:
+                f.pop("verification", None)
+            if v.get("reason"):
+                f["reason"] = v["reason"]
             out.append(f)
     return out
 

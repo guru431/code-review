@@ -15,7 +15,7 @@
   <a href="#getting-started">Getting started</a> · <a href="#documentation">Documentation</a>
 </p>
 
-[![PowerShell shows the distance filter in trails.py and a P2 finding that points to the strict comparison on line 3](docs/screenshots/review.png)](docs/screenshots/review.png)
+**Highlighted offline example** · `python review.py demo review` · exit 0, one P2.
 
 *Why did a 5 km walk disappear when the reader chose “up to 5 km”? The filter uses `<` where it needs `<=`. The [Amber Bay gallery](docs/screenshots/README.md) shows the CLI running on a fictional walking guide with simulated model responses.*
 
@@ -30,13 +30,43 @@ Choose a local or hosted **Chat Completions API**. The CLI uses only the Python 
 
 ## Screenshots
 
-Open any image at full size. The [gallery](docs/screenshots/README.md) includes the PowerShell commands and explains how to read each result.
+The [gallery](docs/screenshots/README.md) shows highlighted excerpts from simulated replies. Reproduce all six steps locally without a key or network.
 
-| **Preview the selected files** | **Recover a finding from a cut-off reply** |
-| --- | --- |
-| [![Git tracks six files. The dry run selects map.js, trails.py and walks.json](docs/screenshots/preview.png)](docs/screenshots/preview.png) | [![A recovered source line alongside exit code 2 and complete set to False](docs/screenshots/partial.png)](docs/screenshots/partial.png) |
-| **Check batch coverage** | **Inspect the starter catalog** |
-| [![One part and three files reviewed, with no incomplete projects](docs/screenshots/batch.png)](docs/screenshots/batch.png) | [![One verified check and one hypothesis in the local catalog](docs/screenshots/patterns.png)](docs/screenshots/patterns.png) |
+**Selection** · `python review.py demo preview`
+
+Exit 0. Three of six files selected. No requests or findings.
+
+[![Selection](docs/screenshots/preview.png)](docs/screenshots/preview.png)
+
+**Complete reply** · `python review.py demo review`
+
+Exit 0, one P2, `complete: true`. Walks at the 5 km limit disappear.
+
+[![Complete reply](docs/screenshots/review.png)](docs/screenshots/review.png)
+
+**Cut-off reply** · `python review.py demo partial`
+
+Exit 2, one P2 recovered, `complete: false`. Retry this part.
+
+[![Cut-off reply](docs/screenshots/partial.png)](docs/screenshots/partial.png)
+
+**Logic check** · `python review.py demo analysis`
+
+Exit 0. One P2 confirmed in a second request.
+
+[![Logic check](docs/screenshots/analysis.png)](docs/screenshots/analysis.png)
+
+**Batch** · `python review.py demo batch`
+
+Exit 0. Three files in one part, one P2.
+
+[![Batch](docs/screenshots/batch.png)](docs/screenshots/batch.png)
+
+**Checklist** · `python review.py demo patterns`
+
+Exit 0. Two rules, one in the checklist. No review performed.
+
+[![Checklist](docs/screenshots/patterns.png)](docs/screenshots/patterns.png)
 
 ## Getting started
 
@@ -98,6 +128,25 @@ python ../code-review/review.py review --diff main --dry-run
 python ../code-review/review.py review --diff main
 ```
 
+Run `review --staged --dry-run` inside the working tree to select only the index. In `--diff`, different staged and working versions have separate labels. Removed versions appear in `deleted`. Only eligible Git untracked files can re-enter as new. Use `--changed-lines` to include line ranges in the submitted version without deleted text. A directory walk outside Git skips nested repositories. Links and private paths stay excluded. Default formats include Python, JS/TS, PowerShell, Bash, Go, Rust, Java, C#, PHP, SQL, configuration and [other sources](code-review-multi.py). Opt into C/C++ and headers with `--cpp`.
+
+### Preview and history
+
+`review`, `analyze` and `batch` accept `--dry-run`, `--show-request` and `--explain-selection [FILE]`. Only the explicit message preview prints masked prompts. Character counts are measured, token estimates approximate. Verification messages depend on future responses. To identify changed inputs by name, save only fingerprints with `--save-preview`. Repeat your selection options with `--confirm ID` using the returned `preview_id`. A changed source, server, model or instruction requires a new preview.
+
+```sh
+python review.py ui
+python review.py --lang en --model-lang ru review . --format text --max-requests 5
+python review.py review . --passes correctness data requirements --verify-model verifier --dry-run
+python review.py analyze . --document README.md#Development --test-file tests/test_example.py --dry-run
+python review.py history
+python review.py status
+```
+
+The interface and model languages are independent. The menu requires an interactive terminal and supports `--theme system|light|dark|mono`, `NO_COLOR` and `--ascii`. Set `--part-size N` for a source character cap. Each independent pass sees the same selection. The verifier uses the specified model at the same endpoint. Add translations, document sections and individual tests explicitly. Check the preview before sending.
+
+Use `record_id` from JSON or `id` from history. Local commands include `status ID`, `compare OLD NEW`, `reparse ID --part 1` and `judge ID`. Use `judge ID --item 1 --decision reject --reason "…"` to save a separate human decision. Changes to the file require another look. Resume a single review by repeating the command with `--resume ID`. For CI, `--format ci` returns the schema version, status, completeness, priorities and report path. `--fail-on P2` exits 3 for P1 or P2. `--incomplete fail` exits 2 for incomplete work. Execution failures exit 1.
+
 ### Read the result
 
 `review` writes JSON to standard output and diagnostics to standard error. Here is the result behind the first screenshot.
@@ -155,13 +204,31 @@ python review.py --registry projects.json batch
 - Read `coverage.complete` in the batch log under `.code-review/logs/`. A large file counts as reviewed only when all fragments of the same version have complete responses. A run capped by `CODE_REVIEW_MAX_PARTS` can exit successfully with work left.
 - For scheduled runs, your scheduler can supply `CODE_REVIEW_USED_WEEKLY_PCT` and `CODE_REVIEW_USED_MONTHLY_PCT` alongside `CODE_REVIEW_MAX_WEEKLY_PCT` and `CODE_REVIEW_MAX_MONTHLY_PCT`. The tool reads these values from the environment and makes no billing API calls.
 
+### Queue recovery
+
+Use `batch --format json` for a per-invocation result. Its `report` names the summary. Check `not_reviewed`, `incomplete_projects` and `coverage.complete`. An empty selection may exit successfully with zero coverage. `CODE_REVIEW_MAX_PARTS` counts parts started per invocation, including incomplete replies. `--max-requests N` limits all HTTP attempts including retries and probes.
+
+| State | Action |
+| --- | --- |
+| Missing or `done` | Start a new `batch` or use `batch --repair` for gaps and changes. |
+| `running` | Check `status`. Use `batch --resume` after reboot or two hours without a heartbeat. |
+| `paused` | Check quota and retry time. Run `batch --resume` after the pause. |
+| `capped` | A new `batch` rotates to the saved cursor. Repeat `batch --repair` for cumulative coverage. |
+| `abandoned` | The window expired. Run `batch --repair` for missing fragments. |
+
+The batch window ends Sunday at 23:59:59 local time. A scheduler may supply quota readings. Manual batch runs share these limits and do not install scheduled tasks.
+
 ## Privacy and local files
 
 Keep **`.code-review/`** private. By default it sits next to `review.py` and holds logs, model responses, checkpoints, deduplication history and the working catalog. Choose a separate location per workspace with `--home PATH` before the command or `CODE_REVIEW_HOME`. The default registry is `projects.json` inside that directory. Override it with `--registry PATH` or `CODE_REVIEW_REGISTRY`.
 
-- **Prompt context.** Reviews can include earlier decisions from local archives. Analysis also reads project guidance and Markdown journals. The dry run lists source files only.
+- **Prompt context.** Reviews can include earlier decisions from local archives. Analysis also reads project guidance and Markdown journals. The dry run lists inputs and planned writes.
 - **Project writes.** Batch output defaults to `artifact` in the private directory. Setting `review_output` to `findings` also updates the project's `FINDINGS.md` and can archive entries. Use `analyze --write` to update findings, ideas, architecture notes and deduplication history. Inspect changes before committing.
 - **Pattern extraction.** Each contributing project needs `"allow_patterns": true`. Projects marked `"privacy": "private"` are excluded from extraction. You can still request a review of those projects.
+
+Choose a private `--home` outside Git or an explicitly ignored path. Run `doctor` to check the effective configuration and ignore rules for actual state files. Duplicate keys and invalid types fail validation. A registered directory and its name share the same settings. An explicit `review_output: artifact` limits analysis with `--write` to private reports and history, leaving both project journals untouched.
+
+Use `--plan` on analysis or batch to keep a report and preview the diff without modifying the project. Batch requires `review_output: findings` for a journal plan. Apply the reviewed plan with `apply ID --select PROJECT` or keep only the report. The tool rechecks permissions and journal contents before writing.
 
 ## Development
 

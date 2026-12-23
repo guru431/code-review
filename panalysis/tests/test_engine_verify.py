@@ -88,7 +88,7 @@ def test_fragment_found_for_nested_registry_project():
     frag = engine._source_fragment(SOURCES, "examples/store/app/page.php", "100")
     assert "100: line100" in frag and "50: line50" in frag and "49: line49" not in frag
 
-    assert engine._source_fragment(SOURCES, "app/page.php", "100") == frag
+    assert engine._source_fragment(SOURCES, "app/page.php", "100") == ""
 
 
 def test_verifier_and_analysis_spend_project_analysis_budget(monkeypatch):

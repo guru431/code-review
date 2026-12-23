@@ -40,7 +40,7 @@ python review.py patterns refresh --dry-run
 python review.py patterns promote --dry-run
 ```
 
-Extraction creates local data files under `.code-review/patterns/data/`. It normalizes review logs and looks for removed finding sections in the Git history of each eligible project. A removed section can be evidence of a fix. Verify the change before relying on it. Both previews run offline and leave state untouched.
+Extraction creates local data files under `.code-review/patterns/data/`. It normalizes review logs and looks for removed finding sections in the Git history of each eligible project. A deletion alone has no verification weight. Use `patterns inspect` to locate the commit. After checking the actual fix with Git, attest to that record with `patterns confirm-fix ID`. A declined item cannot be confirmed. Both previews run offline and leave state untouched.
 
 The following commands can send text to the configured model and update local files.
 
@@ -52,5 +52,23 @@ python review.py patterns promote --since 180
 1. Refresh compares findings against saved signatures. With at least five new findings, it asks the model to group recurring issues on each platform. Groups of at least two findings go into `CANDIDATES.md`.
 2. Promotion compares candidates with matching findings, earlier fixes and catalog entries. A rule needs evidence from at least two projects or three directories, plus a matching fix or two model families. A rule supported only by models remains a hypothesis.
 3. Promotion rebuilds the catalog. Duplicates and rejected candidates go into `CANDIDATES-archive.md`. Candidates with insufficient evidence stay in the queue.
+
+## Evidence and local decisions
+
+The window is measured in elapsed days from the event timestamp. Legacy logs use the date in the filename suffix at local midnight. Undated rows are omitted. Git history uses the same window. Invalid registries stop extraction. The deepest registered owner controls eligibility, and ambiguous owners are skipped.
+
+New candidates have stable IDs derived from platform, title and detection text. Multiple models can support one occurrence, which still counts as a single instance. Promotion prioritizes examples from independent sources, records commit references and rotates the queue after its request cap. Incomplete replies leave affected candidates pending. Rebuilding validates required fields, IDs and supporting evidence before replacing the generated files. Removed IDs with signature history remain reserved.
+
+```sh
+python review.py patterns inspect
+python review.py patterns decide AP-002 hypothesis --reason "Needs a verified fix"
+python review.py patterns revoke demo
+python review.py patterns revoke demo --apply
+python review.py patterns evaluate patterns/seed/pairs.json patterns/seed/CATALOG.md
+```
+
+Inspect the proposed changes before using `--apply`. Revocation removes matching active signatures and evidence and excludes rules that lose their support. Review logs, original Markdown examples and the local decision trail remain private historical records. Legacy evidence without a project fingerprint requires manual inspection. A duplicate with a confirmed fix marks a hypothesis for re-evaluation. Inspect its evidence before `patterns decide AP-002 verify --reason "…"`. Use `reject` with a reason to retire an entry.
+
+Evaluation is offline. Supply two or more catalog paths to compare versions. In [the example pairs](seed/pairs.json), the keys under `ratings` are catalog filenames. A true rating means the check fired. The report separates misses, false positives and unrated examples and counts checklist characters.
 
 **Keep the state directory private.** Requests can include excerpts of finding descriptions, past fixes, rule text and model names. Redaction can miss sensitive text. Inspect the inputs before sending them to an external endpoint. Existing candidates and catalog entries remain in the working copy after a project opts out. Use a separate `--home` for each trust boundary and keep generated data out of version control.

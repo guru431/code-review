@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Analyze a directory or registered project. Print findings as JSON by default."""
 import argparse
-import hashlib
+import uuid
+import review_config as config
+from panalysis import context, engine
+from crutils import finding_hash, project_root_hash, _state_rmw_lock, existing_finding_hashes
+from panalysis.routing import audit_path, idea_keys, _idea_key
 import json
 import re
 import sys
@@ -12,8 +16,7 @@ from importlib import import_module
 from pathlib import Path
 
 from crutils import (MAX_CHARS_PER_PART, PARTITION_THRESHOLD, atomic_write_text,
-                     cleanup_findings_md, greedy_partition, load_seen, mask_structure,
-                     registry_path)
+                     cleanup_findings_md, greedy_partition, load_seen, mask_structure)
 from panalysis.context import DEFAULT_TOTAL_CAP, load_intent_context, load_sunset_projects
 from panalysis.dedup import filter_seen, register_seen, save_project_seen
 from panalysis.engine import (IncompleteAnalysis, analyze_glm, split_verdicts,
@@ -37,11 +40,11 @@ def _run_path(name: str) -> Path:
     return RUN_DIR / f".project-analysis-run-{safe}.json"
 
 
-def load_run_state(name: str, sig: str) -> dict | None:
+def load_run_state(name: str, sig: str, count=None) -> dict | None:
     """Only reuse checkpoints matching the current file set and partition size."""
     p = _run_path(name)
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = config.strict_json(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("sig") != sig:
@@ -53,13 +56,26 @@ def load_run_state(name: str, sig: str) -> dict | None:
             or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)):
         print("Invalid checkpoint, restarting analysis", file=sys.stderr)
         return None
-    return {"done_parts": parts, "findings": mask_structure(rows)}
+    try:
+        if len(set(parts)) != len(parts) or (count is not None and any(i > count for i in parts)):
+            raise ValueError()
+        engine._complete_response(json.dumps({"findings": rows}), "stop")
+        for key, verdict in data.get("verdicts", {}).items():
+            if not isinstance(verdict, dict) or type(verdict.get("real")) is not bool or not verdict.get("reason"):
+                raise ValueError()
+        if not all(isinstance(t, str) for t in data.get("summaries", [])):
+            raise ValueError()
+    except (ValueError, AttributeError, TypeError):
+        print("Invalid checkpoint, restarting analysis", file=sys.stderr)
+        return None
+    return mask_structure(data)
 
 
 def save_run_state(name: str, sig: str, done_parts: list, findings: list,
-                   incomplete: dict | None = None) -> None:
+                   incomplete: dict | None = None, **extra) -> None:
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     data = {"sig": sig, "date": DATE, "done_parts": done_parts, "findings": findings}
+    data.update(extra)
     if incomplete is not None:
         data["incomplete"] = incomplete
     atomic_write_text(_run_path(name), json.dumps(mask_structure(data), ensure_ascii=False, indent=2))
@@ -70,25 +86,17 @@ def clear_run_state(name: str) -> None:
 
 
 def _target(target: str) -> tuple[str, Path, dict]:
-    """Prefer explicit local directories in standalone mode."""
+    projects = config.read_projects(REGISTRY, optional=True)
+    roots = {n: (REGISTRY.parent / m["path"].replace("\\", "/")).resolve()
+             for n, m in projects.items()}
     local = Path(target).expanduser()
-    if not INTEGRATED and local.is_dir():
-        path = local.resolve()
-        return path.name or "project", path, {}
-    if not REGISTRY.is_file():
-        raise ValueError("expected a project directory or a configured registry")
-    registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
-    if not isinstance(registry, dict) or not isinstance(registry.get("projects"), dict):
-        raise ValueError("registry must contain a projects object")
-    meta = registry["projects"].get(target)
-    if not isinstance(meta, dict) or not isinstance(meta.get("path"), str) or not meta["path"]:
-        raise ValueError("unknown project or missing registry path")
-    if not INTEGRATED and (target in {".", ".."} or any(ch in target for ch in "/\\:")):
-        raise ValueError("registry names must be single directory names")
-    path = registry_path(meta["path"])
-    if not path.is_dir():
-        raise ValueError("registered directory does not exist")
-    return target, path, registry
+    path = local.resolve() if local.is_dir() and not INTEGRATED else roots.get(target)
+    if path is None or not path.is_dir():
+        raise ValueError("unknown directory or project")
+    matches = [n for n, p in roots.items() if p == path]
+    if len(matches) > 1 or (target in roots and path != roots[target]):
+        raise ValueError("ambiguous project name or directory")
+    return (matches[0] if matches else path.name or "project"), path, {"projects": projects}
 
 
 def _analyze_part(part, intent, label, sunset, path, name):
@@ -104,22 +112,25 @@ def _analyze_part(part, intent, label, sunset, path, name):
         return analyze_glm(part, intent, label, sunset, project_dir=path, project_name=name)
 
 
-def _write_results(path, name, findings, meta):
+def _write_results(path, name, findings, meta, run_name, summary, delivery):
     output = "artifact" if meta.get("review_output") == "artifact" else "findings"
+    if any(f["dimension"] == "architecture" for f in findings):
+        audit_path(WIKI_PROJECTS, run_name, DATE)
     if output != "artifact" and INTEGRATED:
         cleanup_findings_md(path)
-    kept = append_analysis_findings_md(path, name, findings, DATE, output)
-    if output == "artifact" and kept:
-        for row in kept:
+    if output != "artifact":
+        append_analysis_findings_md(path, name, findings, DATE, output)
+        append_ideas_md(path, name, [f for f in findings if f.get("dimension") == "feature"], DATE)
+    elif INTEGRATED:
+        for row in findings:
             print(json.dumps(mask_structure(row), ensure_ascii=False), file=sys.stderr)
-    append_ideas_md(path, name, [f for f in findings if f.get("dimension") == "feature"], DATE)
-    page = write_architecture_audit(WIKI_PROJECTS, name, findings, summary="", date=DATE)
+    page = write_architecture_audit(WIKI_PROJECTS, run_name, findings, summary, DATE, delivery)
     if page:
         print(f"Architecture audit -> {page}", file=sys.stderr)
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="review.py analyze", description=__doc__)
     parser.add_argument("target", help="Project directory or name from the project registry")
     parser.add_argument("--write", action="store_true",
                         help="Update project Markdown journals, architecture notes and deduplication history")
@@ -135,10 +146,17 @@ def main(argv=None) -> int:
         return 1
     write = args.write or INTEGRATED
     # Standalone paths can share a basename across unrelated workspaces.
-    run_name = name
-    if not INTEGRATED:
-        identity = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
-        run_name = f"{name[:80]}-{identity}"
+    safe = re.sub(r"[^\w-]", "_", name)[:36].strip("_") or "project"
+    run_name = name if INTEGRATED else f"{safe}-{project_root_hash(path)[:16]}"
+    meta = registry.get("projects", {}).get(name, {})
+    if getattr(config, "preview", False):
+        return _run(args, path, name, run_name, registry, meta, False)
+    with _state_rmw_lock(RUN_DIR.parent / "locks" / run_name, required=True):
+        return _run(args, path, name, run_name, registry, meta, write)
+
+
+def _run(args, path, name, run_name, registry, meta, write):
+    seen = load_seen(SEEN_PATH, strict=True) if write else {}
     sunset = name in load_sunset_projects(registry)
     try:
         files = crm.collect_files(path)
@@ -146,24 +164,57 @@ def main(argv=None) -> int:
         print(f"Cannot read project sources ({type(exc).__name__})", file=sys.stderr)
         return 1
     if not files:
+        if session := getattr(config, "session", None):
+            session.prepare(name, path, files, [], [], "private")
+            if session.preview():
+                return 0
         print(f"[{name}] no production files", file=sys.stderr)
         if not INTEGRATED:
-            print('{"findings": [], "complete": true}')
+            print(json.dumps({"findings": [], "complete": False, "status": "empty",
+                              "excluded": dict(crm.Counter(crm.selection.values()))}))
         return 0
 
     # Stable allocation keeps checkpoints usable as journals change between runs.
     intent_budget = min(DEFAULT_TOTAL_CAP, MAX_CHARS_PER_PART // 4)
     intent = load_intent_context(path, name, total_cap=intent_budget)
     code_budget = MAX_CHARS_PER_PART - intent_budget
-    total = sum(len(c) for _, c in files)
-    parts = [files]
-    if total > PARTITION_THRESHOLD - intent_budget:
+    code_budget = min(code_budget, getattr(config, "part_size", None) or code_budget)
+    parts = (greedy_partition(files, code_budget)
+             if sum(len(body) for _, body in files) > min(PARTITION_THRESHOLD, code_budget) else [files])
+    while True:
+        largest = max(len(engine.build_analysis_user_message(part, intent, name, sunset)) for part in parts)
+        if largest + 64 <= MAX_CHARS_PER_PART:
+            break
+        code_budget -= max(1024, largest + 64 - MAX_CHARS_PER_PART)
+        if code_budget <= 0:
+            raise ValueError("Analysis context exceeds the prompt budget")
         parts = greedy_partition(files, code_budget)
+    # Include requirements and model instructions. Delivery takes place only after analysis.
+    messages = [engine.analysis_messages(p, intent, f"{name} part {i}/{len(parts)}", sunset, path, name)
+                for i, p in enumerate(parts, 1)]
+    sig = partition_sig([*files, ("context", json.dumps([intent, sunset, args.no_verify, messages,
+                        config.MODELS, config.GATEWAY_BASE_URL, getattr(config, "verify_model", None),
+                        getattr(config, "language", None)]))], code_budget)
+    state = (load_run_state(run_name, sig, len(parts)) if args.resume else None) or {}
+    all_findings = state.get("findings", [])
+    summaries = state.get("summaries", [])
+    requirements = state.get("requirements", [])
+    verdicts = state.get("verdicts", {})
+    delivery = state.get("delivery") or uuid.uuid4().hex
+    done_parts = set(state.get("done_parts", []))
 
-    sig = partition_sig(files, code_budget)
-    state = load_run_state(run_name, sig) if args.resume else None
-    all_findings = list(state["findings"]) if state else []
-    done_parts = set(state["done_parts"]) if state else set()
+    def checkpoint(diagnostic=None):
+        save_run_state(run_name, sig, sorted(done_parts), all_findings, diagnostic,
+                       summaries=summaries, requirements=requirements, verdicts=verdicts,
+                       delivery=delivery, project=name, parts=len(parts))
+
+    if getattr(config, "session", None):
+        session = config.session
+        session.prepare(name, path, files, [m for i, m in enumerate(messages, 1) if i not in done_parts],
+                        context.included, "journals" if (args.write or config.plan) and meta.get("review_output") != "artifact"
+                        else "private", verify=not args.no_verify)
+        if session.preview():
+            return 0
     for i, part in enumerate(parts, 1):
         if i in done_parts:
             continue
@@ -182,39 +233,79 @@ def main(argv=None) -> int:
                 detail = "check the model endpoint, model name and JSON response"
             else:
                 detail = type(exc).__name__
-            save_run_state(run_name, sig, sorted(done_parts), all_findings, diagnostic)
+            checkpoint(diagnostic)
+            if not INTEGRATED:
+                print(json.dumps({"complete": False, "status": "paused", "findings": all_findings,
+                                  "diagnostic": diagnostic}, ensure_ascii=False))
             print(f"Stopped on {label} ({detail}). Rerun with --resume.", file=sys.stderr)
-            return 2 if isinstance(exc, crm.RateLimited) else 1
+            return 2 if isinstance(exc, (crm.RateLimited, crm.RequestLimit)) else 1
         all_findings.extend(mask_structure(parsed["findings"]))
+        summaries.append(mask_structure(parsed.get("summary", "")))
+        requirements.extend(mask_structure(parsed.get("requirements", [])))
         done_parts.add(i)
-        save_run_state(run_name, sig, sorted(done_parts), all_findings)
+        checkpoint()
 
-    findings = apply_antinoise_filter(all_findings, sunset)
-    seen = load_seen(SEEN_PATH) if write else {}
     now = time.time()
-    new = filter_seen(findings, seen, now=now, project=run_name, ttl_days=SEEN_TTL_DAYS)
-    pending = []
+    # Keep raw findings untouched for resumption. A delivered row can still need verification.
+    rows = [dict(f) for f in all_findings]
+    for f in rows:
+        key = f"{run_name}:{finding_hash(f)}"
+        record = seen.get(key, {})
+        if not isinstance(record, dict):
+            raise ValueError("Invalid seen entry")
+        if ((record.get("verdict") == "rejected" and record.get("sig") != sig)
+                or (record.get("verdict") == "unverified" and not args.no_verify)
+                or f["severity"] < (record.get("sev") or "P1")):
+            seen.pop(key, None)
+    fresh = filter_seen(rows, seen, now=now, project=run_name, ttl_days=SEEN_TTL_DAYS)
+    if write:
+        declined = existing_finding_hashes(path / "FINDINGS-archive.md", include_closed=True)
+        fresh = [f for f in fresh if finding_hash(f) not in declined]
+    journal = path / "IDEAS.md"
+    if write and journal.is_file() and not journal.is_symlink():
+        known = idea_keys(journal.read_text(encoding="utf-8-sig"))
+        fresh = [f for f in fresh if f["dimension"] != "feature"
+                 or _idea_key(f["description"]) not in known]
+    new = apply_antinoise_filter(fresh, sunset)
+    pending, rejected, checks = [], [], []
     logic = [f for f in new if f.get("dimension") in ("logic", "correctness")]
-    if args.no_verify and not INTEGRATED:
+    if args.no_verify:
         for f in logic:
             f["verification"] = "unverified"
-    elif logic and not args.no_verify:
+    elif logic:
         print(f"Checking logic ({verification_note()})", file=sys.stderr)
-        verdicts = verify_logic(logic, sources=dict(files))
-        confirmed, rejected, pending = split_verdicts(logic, verdicts)
-        confirmed_ids = {id(f) for f in confirmed}
-        if rejected and write:
-            register_seen(rejected, seen, run_name, now)
-            save_project_seen(SEEN_PATH, seen, run_name, now, SEEN_TTL_DAYS)
-        new = [f for f in new
-               if f.get("dimension") not in ("logic", "correctness") or id(f) in confirmed_ids]
+        missing = [f for f in logic if finding_hash(f) not in verdicts]
+        results = verify_logic(missing, sources=dict(files), intent=intent)
+        answers = {**verdicts, **{finding_hash(f): v for f, v in zip(missing, results)}}
+        for f in logic:
+            key = finding_hash(f)
+            v = answers.get(key, {"pending": True})
+            if not v.get("pending") and not v.get("unverified"):
+                verdicts[key] = v
+            quote = engine._source_fragment(dict(files), f["file"], f["lines"], radius=0)
+            checks.append({"finding": dict(f, evidence=quote), **v,
+                           "same_model": (getattr(config, "verify_model", None) or
+                                          config.MODELS[config.MODEL]["role"]) == config.MODELS[config.MODEL]["role"]})
+        checkpoint()
+        confirmed, rejected, pending = split_verdicts(logic, [answers.get(finding_hash(f), {}) for f in logic])
+        new = [f for f in new if f not in rejected and f not in pending]
 
     if write:
-        _write_results(path, name, new, registry.get("projects", {}).get(name, {}))
-        register_seen(new, seen, run_name, now)
+        if not pending or INTEGRATED:
+            _write_results(path, name, new, meta, run_name, "\n".join(summaries), delivery)
+            register_seen(rejected, seen, run_name, now, sig=sig, rejected=True)
+            register_seen(new, seen, run_name, now, sig=sig)
         save_project_seen(SEEN_PATH, seen, run_name, now, SEEN_TTL_DAYS)
     if not INTEGRATED:
-        print(json.dumps({"findings": new, "complete": not pending}, ensure_ascii=False))
+        unverified = sum(f.get("verification") == "unverified" for f in new)
+        stats = {"received": len(rows), "known": len(rows)-len(fresh),
+                 "filtered": len(fresh)-len(new)-len(rejected)-len(pending),
+                 "rejected": len(rejected), "accepted": len(new)-unverified,
+                 "unverified": unverified, "pending": len(pending)}
+        print(json.dumps({"findings": new, "complete": not pending, "summary": summaries,
+                          "counts": stats, "checks": checks, "requirements": requirements,
+                          "context_complete": not context.diagnostics,
+                          "context_errors": context.diagnostics}, ensure_ascii=False))
     else:
         counts = {}
         for row in new:
@@ -223,7 +314,7 @@ def main(argv=None) -> int:
         print(f"[{name}] new findings: {counts}", file=sys.stderr)
 
     if pending:
-        save_run_state(run_name, sig, sorted(done_parts), all_findings)
+        checkpoint()
         print(f"{len(pending)} verdicts pending. Rerun with --resume.", file=sys.stderr)
         return 2
     clear_run_state(run_name)

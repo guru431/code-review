@@ -32,6 +32,12 @@ The public checkout starts with a clean history and synthetic examples. The orig
 
 The standalone checkout runs directly with Python. Catalog generation is the local build command. Recovery of an interrupted review uses the saved state and `--resume` or `--repair` as described in the CLI guide.
 
+## Local state checks
+
+Use `python review.py --home ../private doctor` before using a custom state directory. Keep it outside Git or verify that the directory is ignored. The check never edits ignore rules. The [queue state table](../README.md#queue-recovery) distinguishes capped rotation, cumulative repair and resumed windows. Each batch attempt gets a separate report. Use the returned `report` path rather than globbing by date. A malformed checkpoint requires a backup or a fresh state directory.
+
+`workflow.py` prepares messages and records masked responses in `runs/`. `local_reports.py` reads those records, checks write plans and records human decisions. `terminal_ui.py` uses the public entry point. The offline demo runs against temporary Git fixtures under `.tmp/`. Never stage previews, logs, local decisions or generated catalogs.
+
 ## Publication checks
 
 Review the proposed diff and outgoing commits for private data and run the [local checks](../CLAUDE.md#local-checks) before an authorized publication. [.gitignore](../.gitignore) keeps local files out of ordinary staging. [.github-push-deny](../.github-push-deny) supplies the path denylist for the calling application's release wrapper.

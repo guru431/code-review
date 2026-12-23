@@ -63,5 +63,5 @@ def test_platform_of():
     assert platform_of("ui/App.tsx") == "js-ts"
     assert platform_of("page.html") == "js-ts"
     assert platform_of("conf.yml") == "config"
-    assert platform_of("weird.xyz") == "config"
-    assert platform_of("") == "config"
+    assert platform_of("weird.xyz") == "unknown"
+    assert platform_of("") == "unknown"
