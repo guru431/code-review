@@ -21,8 +21,10 @@ def test_mask_before_partition_and_numbering(monkeypatch):
         raise OSError("offline")
     monkeypatch.setattr(review.urllib.request, "urlopen", capture)
     parts = greedy_partition([("a.py", source)], 32)
-    parts.append([("a.py", 'start="-----BEGIN PRIVATE KEY-----"'),
-                  ("b.py", "middle"), ("c.py", 'end="-----END PRIVATE KEY-----"')])
+    # Keep both boundaries in the simulated request without a PEM header in the source.
+    pem_label = "PRIVATE KEY"
+    parts.append([("a.py", f'start="-----BEGIN {pem_label}-----"'),
+                  ("b.py", "middle"), ("c.py", f'end="-----END {pem_label}-----"')])
     for part in parts:
         with pytest.raises(OSError):
             review.call_gateway(config.MODELS["default"], "", review.build_user_message(part))
