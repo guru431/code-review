@@ -315,7 +315,7 @@ def test_analysis_and_verification_send_masked_messages(tmp_path, monkeypatch, c
         envelope = {"choices": [{"message": {"content": json.dumps(data)}, "finish_reason": "stop"}]}
         return BytesIO(json.dumps(envelope).encode())
 
-    monkeypatch.setattr(pa.crm.urllib.request, "urlopen", send)
+    monkeypatch.setattr(pa.crm.transport, "urlopen", send)
     assert pa.main([str(project)]) == 0
     assert len(calls) == 2
     assert "Purpose: sample" in calls[0] and "Source excerpt" in calls[1]

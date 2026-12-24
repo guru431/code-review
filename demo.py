@@ -25,10 +25,9 @@ def fixture(root):
         p = root / name
         p.parent.mkdir(exist_ok=True)
         p.write_text(body, encoding="utf-8")
-    import review_config as config
+    from review_inputs import run_git
     for args in (["init", "-q"], ["add", "."]):
-        subprocess.run(["git", "-C", str(root), *args], env=config.git_env(), timeout=10,
-                       check=True, capture_output=True)
+        run_git(root, *args, timeout=10, check=True)
 
 
 def answer(request, timeout):
@@ -52,9 +51,8 @@ def answer(request, timeout):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="review.py demo", description=__doc__)
-    parser.add_argument("step", choices=STEPS)
-    args = parser.parse_args(argv)
+    from review import parse_args
+    args = argv if isinstance(argv, argparse.Namespace) else parse_args(["demo", *argv])
     parent = ROOT / ".tmp"
     parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as tmp:
@@ -65,7 +63,7 @@ def main(argv):
         env = {k: v for k, v in os.environ.items() if not k.startswith("CODE_REVIEW_")}
         env.update(CODE_REVIEW_HOME=str(Path(tmp) / "private"), CODE_REVIEW_REGISTRY=str(reg),
                    CODE_REVIEW_MODEL="demo", CODE_REVIEW_BASE_URL="http://127.0.0.1:1/v1")
-        return subprocess.run([sys.executable, str(Path(__file__)), args.step], cwd=target,
+        return subprocess.run([sys.executable, str(Path(__file__)), args.step, args.lang, args.model_lang or args.lang], cwd=target,
                               timeout=30, env=env).returncode
 
 
@@ -75,8 +73,9 @@ if __name__ == "__main__":
     cli = {"preview": ["review", ".", "--dry-run"], "review": ["review", "."],
            "partial": ["review", "."], "analysis": ["analyze", "."],
            "batch": ["batch", "--format", "json"], "patterns": ["patterns", "build"]}
-    with patch("urllib.request.urlopen", answer):
-        sys.argv = ["review.py", *cli[step]]
+    with patch("review_transport.urlopen", answer):
+        languages = ["--lang", sys.argv[2], "--model-lang", sys.argv[3]] if len(sys.argv) > 3 else []
+        sys.argv = ["review.py", *languages, *cli[step]]
         rc = review.main()
         if step == "patterns":
             print((Path(os.environ["CODE_REVIEW_HOME"]) / "patterns/catalog.json").read_text(encoding="utf-8"))

@@ -35,6 +35,7 @@ def weekend_deadline(started_ts: float) -> float:
 
 def new_run(provider: str, run_date: str, queue: list[str], now: float) -> dict:
     return {
+        "schema": 1,
         "run_id": f"{provider}_{run_date}_{uuid.uuid4().hex}",
         "provider": provider,
         "status": "running",
@@ -52,9 +53,35 @@ def new_run(provider: str, run_date: str, queue: list[str], now: float) -> dict:
 
 
 def load_run(path: Path) -> dict | None:
+    def count(value):
+        return type(value) is int and value >= 0
+
+    def labels(value):
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+    def valid_files(records):
+        if not isinstance(records, dict):
+            return False
+        for item in records.values():
+            if not isinstance(item, dict):
+                return False
+            parts = item.get("fragments", [])
+            if not isinstance(parts, list) or not all(isinstance(p, dict) for p in parts):
+                return False
+        return True
+
+    if path.is_symlink():
+        raise ValueError("Invalid checkpoint link")
+    incompatible = False
     try:
         state = strict_json(path.read_text(encoding="utf-8"))
+        if type(state.get("schema", 1)) is not int or state.get("schema", 1) != 1:
+            incompatible = True
+            raise ValueError()
         queue = state["queue"]
+        if (any(not count(state.get(k, 0)) for k in ("windows", "infra_pauses", "parts_started", "parts_done"))
+                or any(not isinstance(v, str) for k in ("errors", "skipped") for v in state[k].values())):
+            raise ValueError()
         if (not isinstance(queue, list) or not all(isinstance(n, str) for n in queue)
                 or len(queue) != len(set(queue)) or not isinstance(state["completed"], list)
                 or state["status"] not in {"paused", "running", "capped", "done", "abandoned"}
@@ -72,7 +99,12 @@ def load_run(path: Path) -> dict | None:
             if (not isinstance(p["stats"], dict) or not isinstance(done, list)
                     or not isinstance(p.get("sig"), str)
                     or any(type(n) not in (int, float) or n < 0 for n in p["stats"].values())
-                    or not isinstance(p.get("carried_files", {}), dict)
+                    or not valid_files(p.get("carried_files", {}))
+                    or not isinstance(p.get("planned", {}), dict)
+                    or any(not k.isascii() or not k.isdecimal() or not labels(v)
+                           for k, v in p.get("planned", {}).items())
+                    or not labels(p.get("pending_files", []))
+                    or any(not count(p.get(k, 0)) for k in ("parts_started", "max_chars", "retry_max_chars"))
                     or not isinstance(p.get("unanswered", {}), dict)
                     or type(p["n_parts"]) is not int or p["n_parts"] < 0
                     or len(done) != len(set(done))
@@ -84,21 +116,22 @@ def load_run(path: Path) -> dict | None:
                         or not isinstance(cov["parts"], dict)):
                     raise ValueError()
                 for number, item in cov["parts"].items():
-                    if (not number.isdecimal() or int(number) not in done
+                    if (not number.isascii() or not number.isdecimal() or int(number) not in done
                             or not isinstance(item["files"], dict) or not isinstance(item["date"], str)):
                         raise ValueError()
         for records in state.get("repair_baseline", {}).values():
-            if not isinstance(records, dict) or not all(isinstance(rec, dict) for rec in records.values()):
+            if not valid_files(records):
                 raise ValueError()
         return state
     except FileNotFoundError:
         return None
-    except (ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"Invalid checkpoint {path}. Restore it or select a fresh --home.") from exc
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        reason = " (incompatible schema)" if incompatible else ""
+        raise ValueError(f"Invalid checkpoint {path}{reason}. Restore it or select a fresh --home.") from exc
 
 
 def save_run(path: Path, state: dict) -> None:
-    atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2))
+    atomic_write_text(path, json.dumps({"schema": 1, **state}, ensure_ascii=False, indent=2))
 
 
 def is_resumable(state: dict, now: float, boot_ts: float | None = None) -> bool:
@@ -151,6 +184,8 @@ def mark_part_done(state: dict, name: str, part_n: int, delta: dict, now: float)
     p["done_parts"].append(part_n)
     p["done_parts"].sort()
     for k, v in delta.items():
+        if k == "elapsed_s":
+            v = max(0, v)
         p["stats"][k] = p["stats"].get(k, 0) + v
     p["stats"]["elapsed_s"] = round(p["stats"]["elapsed_s"], 2)
     state["heartbeat_ts"] = now

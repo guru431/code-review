@@ -3,15 +3,19 @@ import argparse
 import difflib
 import json
 import os
-import subprocess
+import sys
+import time
+from itertools import islice
 import tempfile
 from pathlib import Path
-from importlib import import_module
 
 import review_config as config
+from review_runtime import current
+from review_inputs import run_git, excluded_by
 from crutils import (_under_findings_lock, atomic_write_text, cleanup_findings_md, finding_hash,
                      mask_secrets, registry_path, split_findings_blocks)
-from workflow import RUNS, count, crm, digest, history, load_run, read, save
+from crutils import validate_journal_root, project_root_hash
+from workflow import state_paths, shell_command, active, count, crm, digest, history, load_run, read, save
 
 
 def render(result, code, ru=False):
@@ -35,7 +39,7 @@ def render(result, code, ru=False):
             lines += [m["content"] for body in result["requests"] for m in body["messages"]]
         return "\n".join(lines)
     rows = result.get("parsed", result).get("findings", [])
-    status = result.get("coverage", {}).get("status") or result.get("status")
+    status = result.get("status") or result.get("coverage", {}).get("status")
     if result.get("complete"):
         label = tr("Complete", "Ответ полный")
     elif status == "empty" or not result and not code:
@@ -51,6 +55,8 @@ def render(result, code, ru=False):
         lines.append(f"\n{f.get('severity','P3')}  {f['file']}:{f.get('lines','-')}  "
                      + (tr("unverified","не проверено") if f.get("verification") == "unverified" else ""))
         lines += [str(f[k]) for k in ("evidence", "description", "suggestion", "reason") if f.get(k)]
+    if result.get("reason"):
+        lines.append(str(result["reason"]))
     if result.get("checks"):
         lines += [str(c.get("reason", "")) for c in result["checks"] if c.get("reason")]
     if result.get("coverage"):
@@ -60,19 +66,19 @@ def render(result, code, ru=False):
     if result.get("next"):
         return "\n".join(lines + ["\n" + result["next"]])
     ident = result.get("record_id", "")
-    if status == "paused":
-        command = "batch --resume"
+    if status in ("paused", "skipped"):
+        args = ["batch", "--resume"]
     elif result.get("coverage") and not result.get("complete"):
-        command = "batch --repair"
+        args = ["batch", "--repair"]
     elif not result.get("complete") and "parsed" in result:
-        command = "review " + json.dumps(str(Path.cwd()), ensure_ascii=False) + " --resume " + ident
+        args = ["review", str(Path.cwd()), "--resume", ident]
     elif result.get("plan"):
-        command = "apply " + ident
+        args = ["apply", ident]
     elif not ident:
-        command = "review . --explain-selection"
+        args = ["review", ".", "--explain-selection"]
     else:
-        command = "status " + ident
-    return "\n".join(lines + ["\npython review.py " + command])
+        args = ["status", ident]
+    return "\n".join(lines + ["\n" + shell_command(["python", "review.py", *args])])
 
 
 def queue_rows(coverage, ru=False, attention=False):
@@ -92,8 +98,7 @@ def queue_rows(coverage, ru=False, attention=False):
 
 
 def git(path, *args):
-    return subprocess.run(["git", "-C", str(path), *args], env=config.git_env(), timeout=20,
-                          encoding="utf-8", capture_output=True, errors="replace")
+    return run_git(path, *args, decode_stdout="replace", timeout=20)
 
 
 def home_guard(home):
@@ -103,7 +108,11 @@ def home_guard(home):
         return "outside"
     tree = Path(root.stdout.strip())
     markers = [".code-review-run.json", ".project-analysis-seen.json", "logs/raw.json",
-               "wiki/project/page.md", "patterns/catalog.json", "runs/example.json"]
+               "wiki/project/page.md", "patterns/catalog.json", "runs/example.json",
+               "projects.json", "previews/" + "0"*64 + ".json", "state/.project-analysis-run-x.json",
+               ".code-review-seen.json", "runs/manual/decisions.json", "runs/reparsed/example.json",
+               "locks/example.lock", "patterns/.pending.json", "patterns/inactive.json",
+               "patterns/.catalog.lock", "redact-patterns.txt"]
     tracked = git(tree, "ls-files", "--", str(home))
     if tracked.returncode or tracked.stdout:
         return "tracked"
@@ -114,10 +123,10 @@ def home_guard(home):
 
 def doctor():
     projects = config.read_projects(optional=True)
-    guard = home_guard(config.HOME)
-    out = {"home": str(config.HOME), "home_guard": guard, "registry": str(config.REGISTRY),
-           "source": "override" if os.getenv("CODE_REVIEW_REGISTRY") else "home",
-           "key_present": bool(os.getenv("CODE_REVIEW_API_KEY")), "model": config.MODELS[config.MODEL]["role"],
+    guard = home_guard(current().HOME)
+    out = {"home": str(current().HOME), "home_guard": guard, "registry": str(current().REGISTRY),
+           "source": "override" if getattr(getattr(current(), "runtime", None), "explicit_registry", False) else "home",
+           "key_present": bool(os.getenv("CODE_REVIEW_API_KEY")), "model": current().MODELS[config.MODEL]["role"],
            "projects": {}}
     from workflow import endpoint
     out["server"] = endpoint()
@@ -128,11 +137,8 @@ def doctor():
         if paths is None:
             paths = crm._walk_paths(path)
         matches = {}
-        import fnmatch
         for rule in meta.get("review_exclude", []):
-            rule = rule.strip("/").replace("\\", "/")
-            matches[rule] = sum(any(fnmatch.fnmatch(x.relative_to(path).as_posix(), rule)
-                                    for x in (p, *p.parents) if x.is_relative_to(path)) for p in paths)
+            matches[rule] = sum(excluded_by(p, path, rule) for p in paths)
         out["projects"][name] = {
             "path": str(path), "exists": path.is_dir(), "matching_exclusions": matches,
             "batch": meta.get("review_output", "artifact"),
@@ -190,7 +196,7 @@ def journal_text(path):
 
 def make_plan(run, selected=None, include_text=False):
     from panalysis.routing import append_analysis_findings_md, append_ideas_md
-    batch = import_module("code-review-cron")
+    import review_batch as batch
     plans = []
     date = run["started"][:10]
     for name, p in run["projects"].items():
@@ -199,9 +205,10 @@ def make_plan(run, selected=None, include_text=False):
         root = Path(p["root"])
         if selected and name not in selected:
             continue
-        rows = [f for f in rows_for(run, name) if not f.get("carried")
+        validate_journal_root(root)
+        rows = [f for f in rows_for(run, name) if (not f.get("carried") or f.get("planned"))
                 and (run["command"] == "analyze" or f.get("verification") != "unverified")]
-        with tempfile.TemporaryDirectory(dir=config.HOME) as tmp:
+        with tempfile.TemporaryDirectory(dir=current().HOME) as tmp:
             d = Path(tmp) / root.name
             d.mkdir()
             names = ("FINDINGS-archive.md", "FINDINGS.md") if run["command"] == "batch" else ("FINDINGS.md", "IDEAS.md")
@@ -211,8 +218,12 @@ def make_plan(run, selected=None, include_text=False):
                     (d / file).write_text(text, encoding="utf-8", newline="\n")
             if run["command"] == "batch":
                 cleanup_findings_md(d)
-                batch.append_findings_md(d, name, [f for f in rows if "skip" not in f.get("_suppress", [])])
+                batch.append_findings_md(d, name, active(rows), date=date)
             else:
+                for file in ("FINDINGS-archive.md", "IDEAS-archive.md"):
+                    original_archive = journal_text(root / file)
+                    if original_archive:
+                        (d / file).write_text(original_archive, encoding="utf-8", newline="")
                 append_analysis_findings_md(d, name, rows, date)
                 append_ideas_md(d, name, [f for f in rows if f["dimension"] == "feature"], date)
             for file, old in original.items():
@@ -242,38 +253,102 @@ def apply_project(root, name, plans):
             atomic_write_text(root / p["file"], p["text"])
 
 
+def record_delivery(run, root, name, plans):
+    from panalysis.dedup import register_seen, save_project_seen
+    from panalysis.routing import idea_keys, duplicate_idea
+    from crutils import existing_finding_hashes
+    rows = rows_for(run, name)
+    changes = {p["file"] for p in plans if p["before"] != p["after"]}
+    written = existing_finding_hashes(root / "FINDINGS.md") if "FINDINGS.md" in changes else set()
+    ideas = idea_keys(journal_text(root / "IDEAS.md")) if "IDEAS.md" in changes else set()
+    rows = [row for row in rows if finding_hash(row) in written or
+            (row.get("dimension") == "feature" and duplicate_idea(row["description"], ideas))]
+    if not rows:
+        return
+    now = time.time()
+    if run["command"] == "batch":
+        import review_batch as batch
+        scope = f"{name}:{project_root_hash(root)}:findings"
+        batch.merge_seen({f"{scope}:{finding_hash(f)}": dict(ts=now, project=name,
+                          file=f["file"], sev=f.get("severity", "P3")) for f in active(rows)})
+    else:
+        import project_analysis as analysis
+        scope = analysis.run_identity(name, root)
+        seen = {}
+        register_seen(rows, seen, scope, now)
+        save_project_seen(analysis.state_paths.SEEN_PATH, seen, scope, now, analysis.SEEN_TTL_DAYS)
+
+
 def apply_plan(run, selected):
     if not run.get("plan"):
         raise ValueError("No approved write scope")
-    for name, project in run["projects"].items():
-        if selected and name not in selected:
-            continue
-        root = Path(project["root"])
+    names = {p["project"] for p in run["plan"]}
+    if selected and set(selected) - names:
+        raise ValueError("Unknown project in --select")
+    registry = config.read_projects(optional=run["command"] != "batch")
+    progress = run.setdefault("application", {})
+    pending = []
+    for name in sorted(set(selected or names)):
+        root = Path(run["projects"][name]["root"])
+        validate_journal_root(root)
         plans = [p for p in run["plan"] if p["project"] == name]
-        if not plans:
-            continue
-        if run["command"] == "batch":
-            meta = config.read_projects().get(name, {})
-            if meta.get("review_output") != "findings" or registry_path(meta["path"]) != root:
-                raise ValueError("Write permission changed")
-        elif any(registry_path(m["path"]) == root and m.get("review_output") == "artifact"
-                 for m in config.read_projects(optional=True).values()):
+        if not root.is_dir() or not os.access(root, os.W_OK):
             raise ValueError("Write permission changed")
+        if run["command"] == "batch":
+            meta = registry.get(name, {})
+            if meta.get("review_output") != "findings" or registry_path(meta["path"]) != root.resolve():
+                raise ValueError("Write permission changed")
+        if any(registry_path(m["path"]) == root.resolve() and m.get("review_output") == "artifact"
+               for m in registry.values()):
+            raise ValueError("Write permission changed")
+        allowed = {"FINDINGS.md", "FINDINGS-archive.md", "IDEAS.md"}
+        for p in plans:
+            if p["file"] not in allowed:
+                raise ValueError("Unexpected journal")
+            path = root / p["file"]
+            if path.exists() and not os.access(path, os.W_OK):
+                raise ValueError("Write permission changed")
+        if name in progress and all(digest(journal_text(root / p["file"])) == p["after"] for p in plans):
+            if progress[name] != "applied":
+                pending.append((name, root, plans, True))
+            continue
         regenerated = make_plan(run, [name], include_text=True)
-        if [{k: v for k, v in p.items() if k != "text"} for p in regenerated] != plans:
+        if len(plans) != len(regenerated):
             raise ValueError("Plan changed, preview again")
-        apply_project(root, name, regenerated)
-    return {"applied": [p["file"] for p in run["plan"] if (not selected or p["project"] in selected)
-                        and p["before"] != p["after"]]}
+        for old, new in zip(plans, regenerated):
+            # A previous attempt can have finished one journal before its sibling failed.
+            if (progress.get(name) == "applying" and old["file"] == new["file"]
+                    and old["after"] == new["before"] == new["after"]):
+                continue
+            if old != {k: v for k, v in new.items() if k != "text"}:
+                raise ValueError("Plan changed, preview again")
+        pending.append((name, root, regenerated, False))
+    if not pending:
+        raise ValueError("Selection already applied")
+    applied = []
+    for name, root, plans, done in pending:
+        progress[name] = "applying"
+        save(state_paths.RUNS / (run["id"] + ".json"), run)
+        if not done:
+            apply_project(root, name, plans)
+        original = [p for p in run["plan"] if p["project"] == name]
+        record_delivery(run, root, name, original)
+        progress[name] = "applied"
+        save(state_paths.RUNS / (run["id"] + ".json"), run)
+        applied.extend(p["file"] for p in plans if p["before"] != p["after"])
+    return {"applied": applied}
 
 
 def decision_queue(run):
     records = read_decisions()
-    rows = run["result"].get("checks", []) or [{"finding": f} for f in rows_for(run)]
+    rows = list(run["result"].get("checks", []))
+    checked = {(c["finding"].get("project"), finding_hash(c["finding"])) for c in rows}
+    rows += [{"finding": f} for f in rows_for(run) if (f.get("project"), finding_hash(f)) not in checked]
     out = []
     for item in rows:
         f = item["finding"]
-        project = run["projects"][f.get("project") or next(iter(run["projects"]))]
+        name = f.get("project") or next(iter(run["projects"]), "")
+        project = run["projects"].get(name, {"root": name, "versions": {}})
         rel = f["file"]
         version = project["versions"].get(rel)
         key = digest([project["root"], finding_hash(f)])
@@ -285,42 +360,66 @@ def decision_queue(run):
 
 
 def read_decisions():
-    path = RUNS / "manual" / "decisions.json"
+    path = state_paths.RUNS / "manual" / "decisions.json"
     return read(path) if path.is_file() else {}
 
 
+def render_local(command, data):
+    if command in ("history", "status"):
+        records = [data] if command == "status" else data
+        lines = ["ID · Started · Command · Status · Model · P1/P2/P3"]
+        for row in records:
+            counts = "/".join(str(row.get("counts", {}).get(k, 0)) for k in ("P1", "P2", "P3"))
+            lines.append(" · ".join([str(row.get(k, "-")) for k in
+                                      ("id", "started", "command", "status", "model")] + [counts]))
+            if command == "status":
+                lines.extend(str(row[k]) for k in ("report", "invocation", "invalid_checkpoints") if k in row)
+                if row.get("batch_state"):
+                    lines.append("batch · " + row["batch_state"]["status"])
+                lines.extend("analyze · " + str(s.get("project", "-")) for s in row.get("analysis_state", []))
+    elif command in ("compare", "judge"):
+        lines = []
+        for i, item in enumerate(data, 1):
+            row = item.get("finding") or item.get("current") or item["previous"]
+            state = item.get("status") or item.get("manual", {}).get("decision", "-")
+            lines.append(f"{i} · {state} · {row.get('severity', 'P3')} · {row['file']} · {row['description']}")
+    else:
+        lines = [f"{k} · {v}" for k, v in data.items()]
+    return "\n".join(" ".join(line.splitlines()) for line in lines)
+
+
 def main(command, argv):
-    p = argparse.ArgumentParser(prog=f"review.py {command}", description=config.tr(
-        "Local operations. No model requests.", "Локальная операция без обращения к модели."))
-    if command not in ("history", "doctor"):
-        p.add_argument("id", nargs="?" if command == "status" else None)
-    if command == "reparse":
-        p.add_argument("--part", type=int, default=1)
-        p.add_argument("--project")
-    elif command == "compare":
-        p.add_argument("current")
-    elif command == "apply":
-        p.add_argument("--select", action="append", metavar="PROJECT")
-    elif command == "judge":
-        p.add_argument("--item", type=int)
-        p.add_argument("--decision", choices=("confirm", "reject", "reproduce"))
-        p.add_argument("--reason")
-    args = p.parse_args(argv)
+    from review import parse_args
+    args = argv if isinstance(argv, argparse.Namespace) else parse_args([command, *argv])
     run = load_run(args.id) if getattr(args, "id", None) else None
     if command == "doctor":
         data = doctor()
     elif command == "status":
         data = run or next(history(), {})
         if not run:
-            checkpoint = config.HOME / ".code-review-run.json"
-            if checkpoint.exists():
-                data["batch_state"] = read(checkpoint)
-            data["analysis_state"] = [read(f) for f in (config.HOME / "state").glob(".project-analysis-run-*.json")]
+            checkpoint = current().HOME / ".code-review-run.json"
+            data["analysis_state"] = []
+            for path in [checkpoint, *(current().HOME / "state").glob(".project-analysis-run-*.json")]:
+                if not path.exists() and not path.is_symlink():
+                    continue
+                try:
+                    state = read(path)
+                    if not isinstance(state, dict):
+                        raise ValueError("Invalid checkpoint")
+                    if path == checkpoint:
+                        import runstate
+                        data["batch_state"] = runstate.load_run(path)
+                    elif isinstance(state.get("done_parts"), list):
+                        data["analysis_state"].append(state)
+                    else:
+                        raise ValueError("Invalid checkpoint")
+                except (ValueError, OSError):
+                    data.setdefault("invalid_checkpoints", []).append(path.name)
     elif command == "history":
         data = [{k: r[k] for k in ("id", "started", "command", "model", "status", "report", "counts")}
                 | {"projects": list(r["projects"]), "remaining": r["result"].get("coverage", {}).get(
                     "not_reviewed", r["result"].get("pending", [])), "retry": r["result"].get("paused_until_ts")}
-                for r in history()]
+                for r in islice(history(), args.limit)]
     elif command == "compare":
         data = compare(run, load_run(args.current))
     elif command == "apply":
@@ -329,10 +428,10 @@ def main(command, argv):
         data = decision_queue(run)
         if args.decision:
             if not args.item or not 1 <= args.item <= len(data) or args.decision == "reject" and not args.reason:
-                p.error("Select an item with --item and supply --reason for rejection")
+                raise ValueError("Select an item with --item and supply --reason for rejection")
             item = data[args.item-1]
-            path = RUNS / "manual/decisions.json"
-            with config._state_rmw_lock(path, required=True):
+            path = state_paths.RUNS / "manual/decisions.json"
+            with config._state_rmw_lock(path):
                 decisions = read_decisions()
                 decisions[item["key"]] = {"decision": args.decision, "reason": mask_secrets(args.reason),
                                           "version": item["version"], "run": args.id}
@@ -342,7 +441,7 @@ def main(command, argv):
         matches = [r for r in run["replies"] if r["part"] == args.part and
                    (not args.project or args.project == r["project"])]
         if len(matches) != 1:
-            p.error("Choose one saved part and project")
+            raise ValueError("Choose one saved part and project")
         part = matches[0]
         raw = part.get("raw_content")
         reasons = []
@@ -368,11 +467,21 @@ def main(command, argv):
             if not accepted or accepted.get("_partial"):
                 reasons.append({"index": index, "reason": "invalid_fields"})
             else:
-                rows.extend(accepted["findings"])
+                for finding in accepted["findings"]:
+                    saved = next((f for f in part.get("findings", [])
+                                  if finding_hash(f) == finding_hash(finding)), {})
+                    for field in ("verification", "reason", "_suppress"):
+                        if field in saved:
+                            finding[field] = saved[field]
+                    rows.append(finding)
         data = {"original_complete": part["complete"], "findings": rows, "recovered": len(rows),
                 "rejected": len(all_rows)-len(rows), "reasons": reasons}
-        save(RUNS / "reparsed" / f"{args.id}-{args.part}-{digest(data)[:12]}.json", data)
-    print(json.dumps(data, ensure_ascii=False))
+        save(state_paths.RUNS / "reparsed" / f"{args.id}-{args.part}-{digest(data)[:12]}.json", data)
+    if args.format == "text":
+        import re
+        print(re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", "", render_local(command, data)))
+    else:
+        print(json.dumps(data, ensure_ascii=False))
     if command == "doctor" and (data["home_guard"] in ("tracked", "unsafe") or
                                 any(m["conflicts"] or not m["exists"] for m in data["projects"].values())):
         return 1

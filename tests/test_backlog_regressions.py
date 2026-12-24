@@ -39,9 +39,8 @@ def test_undecodable_git_names_fail_visibly_instead_of_disappearing(tmp_path, mo
     (tmp_path / ".git").mkdir()
 
     def run(cmd, **kwargs):
-        if kwargs.get("errors") == "strict":
-            raise UnicodeDecodeError("utf-8", b"\xff.py", 0, 1, "invalid byte")
-        return subprocess.CompletedProcess(cmd, 0, "\ufffd.py\0", "")
+        assert "encoding" not in kwargs and "core.fsmonitor=false" in cmd
+        return subprocess.CompletedProcess(cmd, 0, b"\xff.py\0", b"")
 
     monkeypatch.setattr(crm.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="UTF-8"):

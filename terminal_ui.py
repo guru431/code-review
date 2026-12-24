@@ -10,12 +10,13 @@ import textwrap
 from pathlib import Path
 
 import review_config as config
+from review_runtime import current
 from workflow import crm, digest, history, load_run
 from local_reports import queue_rows, render
 
 
 def tr(en, ru):
-    return ru if config.ru else en
+    return ru if current().ru else en
 
 
 def key():
@@ -32,6 +33,8 @@ def key():
     try:
         tty.setraw(sys.stdin)
         c = os.read(sys.stdin.fileno(), 1)
+        if not c:
+            raise EOFError
         if c == b"\x1b" and select.select([sys.stdin], [], [], 0.06)[0]:
             return {b"[A": "up", b"[B": "down", b"[C": "right", b"[D": "left"}.get(
                 os.read(sys.stdin.fileno(), 2), "")
@@ -42,7 +45,7 @@ def key():
 
 def clean(text):
     value = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", str(text))
-    if getattr(config, "ascii_output", False):
+    if getattr(current(), "ascii_output", False):
         return value.replace("·", "|").replace("—", "-").encode("ascii", "replace").decode()
     return value
 
@@ -52,14 +55,27 @@ def wrapped(text, width):
 
 
 def source(row, run):
-    name = row.get("project") or next(iter(run["projects"]))
-    project = run["projects"][name]
-    root = Path(project["root"])
+    name = row.get("project") or next(iter(run["projects"]), None)
+    project = run["projects"].get(name, {})
     label = row["file"]
-    path = root / label
-    if label not in project["versions"] or not crm._passes_filter(path, root=root):
+    if label not in project.get("versions", {}):
         return tr("Unavailable source", "Исходник недоступен")
-    text = crm._read_text(path)
+    root = Path(project["root"])
+    index = project.get("source", {}).get(label) == "index" or label.endswith(" [index]")
+    path = root / (label.removesuffix(" [index]") if index else label)
+    cpp = run.get("invocation", {}).get("cpp", False)
+    try:
+        if index:
+            from review_inputs import run_git
+            ref = ":" + path.relative_to(root).as_posix()
+            raw = run_git(root, "cat-file", "blob", ref, check=True, decode_stdout=None).stdout
+        else:
+            raw = None
+        if not crm._passes_filter(path, root=root, blob=raw, cpp_enabled=cpp):
+            return tr("Unavailable source", "Исходник недоступен")
+        text = crm._decode(raw) if index else crm._read_text(path)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return tr("Unavailable source", "Исходник недоступен")
     if not text or digest(text) != project["versions"][label]:
         return tr("Version changed or index differs", "Версия изменилась или индекс отличается")
     from panalysis.engine import _source_fragment
@@ -69,19 +85,45 @@ def source(row, run):
 def copy_path(value):
     cmd = ["clip.exe"] if os.name == "nt" else next(([tool] for tool in ("pbcopy", "wl-copy") if shutil.which(tool)), None)
     if cmd:
-        subprocess.run(cmd, input=value, encoding="utf-16le" if os.name == "nt" else "utf-8",
-                       check=True, timeout=5)
+        try:
+            subprocess.run(cmd, input=value, encoding="utf-16le" if os.name == "nt" else "utf-8",
+                           check=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return tr("Clipboard unavailable", "Буфер обмена недоступен") + " · " + value
     return value
+
+
+def resume_options(invocation, command, root):
+    args = []
+    if command == "review":
+        if invocation.get("staged"):
+            args.append("--staged")
+        elif invocation.get("diff") is not None:
+            args += ["--diff=" + invocation["diff"]]
+        else:
+            args.append(root)
+        args += ["--passes", *invocation.get("passes", ["general"])]
+    elif command == "analyze":
+        args.append(root)
+    for name in ("cpp", "changed_lines", "plan", "write", "no_verify", "archives", "fail_on_secret"):
+        if invocation.get(name):
+            args.append("--" + name.replace("_", "-"))
+    for name in ("part", "part_size", "verify_model", "document", "test_file"):
+        value = invocation.get(name)
+        for v in value if isinstance(value, list) else [value]:
+            if v is not None:
+                args.extend(["--" + name.replace("_", "-"), str(v)])
+    return args
 
 
 class Terminal:
     def __init__(self, args):
         self.theme = args.theme
         self.ascii = args.ascii
-        config.ascii_output = args.ascii
+        current().ascii_output = args.ascii
         self.path = str(Path.cwd())
-        self.model = config.MODELS[config.MODEL]["role"]
-        self.lang = getattr(config, "language", "en")
+        self.model = current().MODELS[config.MODEL]["role"]
+        self.lang = getattr(current(), "language", "en")
         self.base = ""
         self.mode = "folder"
         self.limit = 10
@@ -176,14 +218,16 @@ class Terminal:
                 print(line if not self.ascii else line.encode("ascii", "replace").decode())
             print(self.color(tr("Up/Down scroll   Enter/Esc back", "Вверх/вниз прокрутка   Enter/Esc назад")))
             c = key()
-            if c in ("\r", "\n", "\x1b", "q", "left"):
+            if c in ("\r", "\n", "\x1b", "q", "left", "\x03"):
                 return
             offset += -1 if c in ("up", "k") else 1
 
     def run(self, args):
         cmd = [sys.executable, str(Path(__file__).with_name("review.py")),
-               "--lang", "ru" if config.ru else "en", "--model-lang", self.lang, *args]
-        env = dict(os.environ, CODE_REVIEW_MODEL=self.model)
+               "--lang", "ru" if current().ru else "en", "--model-lang", self.lang, *args]
+        env = dict(os.environ, CODE_REVIEW_MODEL=self.model, CODE_REVIEW_HOME=str(current().HOME))
+        if current().REGISTRY.exists():
+            env["CODE_REVIEW_REGISTRY"] = str(current().REGISTRY)
         result = subprocess.run(cmd, cwd=self.path if Path(self.path).is_dir() else None,
                                 env=env, encoding="utf-8", capture_output=True, timeout=3600)
         if not result.stdout:
@@ -233,7 +277,7 @@ class Terminal:
             if choice is None:
                 return
             if choice == 0:
-                self.view(run["status"], render(result, run["exit"], config.ru))
+                self.view(run["status"], render(result, run["exit"], current().ru))
             elif choice == 1:
                 self.cards(run)
             elif choice == 2:
@@ -259,9 +303,9 @@ class Terminal:
                 cov = result["coverage"]
                 attention = False
                 while True:
-                    names = [name for name, p in cov["projects"].items() if not attention or p["status"] != "done"]
+                    names = [name for name, p in cov["projects"].items() if not attention or p["status"] != "done" or p["missing"]]
                     i = self.screen(labels[choice], [tr("Toggle attention only", "Только требующие внимания")] +
-                                    queue_rows(cov, config.ru, attention)[1:])
+                                    queue_rows(cov, current().ru, attention)[1:])
                     if i is None:
                         break
                     if i == 0:
@@ -275,10 +319,12 @@ class Terminal:
                                   + "\n".join(project["missing"]))
                         self.view(name, detail)
 
-    def request(self, command, resume=None):
+    def request(self, command, resume=None, invocation=None):
         while True:
             args = [command, "--max-requests", str(self.limit), "--format", "json"]
-            if command == "review":
+            if invocation:
+                args.extend(resume_options(invocation, command, self.path))
+            elif command == "review":
                 args += {"folder": [self.path], "index": ["--staged"], "working": ["--diff"],
                          "branch": ["--diff", self.base]}[self.mode]
             elif command == "analyze":
@@ -303,7 +349,7 @@ class Terminal:
             data = self.run(args + ["--dry-run"])
             if not data or not data.get("preview_id"):
                 return
-            self.view(command, render(data, 0, config.ru))
+            self.view(command, render(data, 0, current().ru))
             n = sum(len(p["files"]) for p in data["projects"].values())
             docs = sum(len(p["documents"]) for p in data["projects"].values())
             while True:
@@ -387,7 +433,11 @@ class Terminal:
                             self.path = next(iter(r["projects"].values()))["root"]
                         extra = ["--resume", r["id"]] if r["command"] == "review" else [
                             "--repair" if r["command"] == "batch" and action == len(options)-1 else "--resume"]
-                        self.request(r["command"], extra)
+                        invocation = r.get("invocation", {})
+                        self.lang = invocation.get("model_lang") or invocation.get("lang") or self.lang
+                        self.model = r["model"]
+                        self.limit = invocation.get("max_requests") or self.limit
+                        self.request(r["command"], extra, invocation)
             elif choice == 5:
                 self.model = input(tr("Model > ", "Модель > ")) or self.model
                 self.lang = "ru" if input("ru/en > ") == "ru" else "en"
@@ -400,15 +450,13 @@ class Terminal:
 
 
 def main(argv):
-    p = argparse.ArgumentParser(prog="review.py ui")
-    p.add_argument("--theme", choices=("system", "dark", "light", "mono"), default="system")
-    p.add_argument("--ascii", action="store_true")
-    args = p.parse_args(argv)
+    from review import parse_args
+    args = argv if isinstance(argv, argparse.Namespace) else parse_args(["ui", *argv])
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print(tr("Use an interactive terminal or review --dry-run.", "Откройте терминал или используйте review --dry-run."))
         return 0
     if args.ascii:
-        config.ru = False
+        current().ru = False
     try:
         Terminal(args).start()
     except (KeyboardInterrupt, EOFError):

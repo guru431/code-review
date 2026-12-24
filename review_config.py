@@ -1,6 +1,5 @@
 """Standalone defaults. The host application supplies its own adapter when embedded."""
 
-import importlib
 import json
 import os
 import re
@@ -9,13 +8,14 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from review_runtime import RuntimeConfig, current
 from review_inputs import git_env, read_projects, strict_json, tr
 
 INTEGRATED = False
 PROJECTS_ROOT = Path.cwd()
 HOME = Path(os.environ.get("CODE_REVIEW_HOME") or Path(__file__).resolve().parent / ".code-review").expanduser().resolve()
 STATE_DIR = HOME
-REGISTRY = Path(os.environ.get("CODE_REVIEW_REGISTRY") or HOME / "projects.json").resolve()
+REGISTRY = Path(os.environ.get("CODE_REVIEW_REGISTRY") or HOME / "projects.json").expanduser().resolve()
 WIKI_PROJECTS = HOME / "wiki"
 PATTERNS_DIR = HOME / "patterns"
 FEEDBACK_DIR = SKILL_CATALOG = None
@@ -61,14 +61,9 @@ def diagnostic(message):
 
 def load_key(name: str) -> str:
     # No implicit endpoint, no provider fallback and no credentials in project files.
-    from urllib.parse import urlsplit
-
-    dest = urlsplit(GATEWAY_BASE_URL)
-    local = dest.hostname in {"localhost", "127.0.0.1", "::1"}
-    if (not dest.hostname or dest.username is not None or dest.query or dest.fragment
-            or not (dest.scheme == "https" or (dest.scheme == "http" and local))):
-        raise ValueError("Set CODE_REVIEW_BASE_URL to an HTTPS API root or a loopback HTTP URL")
-    if not MODELS[MODEL]["role"]:
+    from review_transport import endpoint
+    endpoint(current().GATEWAY_BASE_URL)
+    if not current().MODELS[MODEL]["role"]:
         raise ValueError("Set CODE_REVIEW_MODEL to the model identifier served at your API root")
     return os.environ.get("CODE_REVIEW_API_KEY", "")
 
@@ -110,8 +105,9 @@ def extract_first_json_object(text: str) -> str | None:
 
 
 def llm_call(prompt: str, timeout: int = 600) -> str | None:
-    review = importlib.import_module("code-review-multi")
-    reply = review.call_gateway(MODELS[MODEL], "Return the requested JSON object.", prompt,
+    import review_core as review
+    from patterns.requests import SYSTEM
+    reply = review.call_gateway(current().MODELS[MODEL], SYSTEM, prompt,
                                 timeout=timeout)
     try:
         choice = reply["response"]["choices"][0]
@@ -139,11 +135,15 @@ def ideas_header(project: str) -> str:
 
 
 @contextmanager
-def _state_rmw_lock(path: Path, wait: float = 5.0, stale: float = 60.0, *, required=False):
+def _state_rmw_lock(path: Path, wait: float = 5.0):
     """Keep a stable inode. Closing the handle releases the OS lock even on failure."""
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + wait
-    with path.with_name(path.name + ".lock").open("a+b") as handle:
+    lock = path.with_name(path.name + ".lock")
+    if lock.is_symlink() or lock.parent.is_symlink():
+        raise ValueError("Unsafe state lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "r+b") as handle:
         while True:
             try:
                 if os.name == "nt":
@@ -158,7 +158,7 @@ def _state_rmw_lock(path: Path, wait: float = 5.0, stale: float = 60.0, *, requi
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"State lock unavailable for {path.name}") from exc
                 time.sleep(0.05)
-        yield
+        yield handle
 
 
 def mask_outbound(text: str) -> str:

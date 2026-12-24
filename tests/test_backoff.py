@@ -20,7 +20,7 @@ class _FakeResp:
     def __exit__(self, *a):
         return False
 
-    def read(self):
+    def read(self, size=-1):
         return self._raw
 
 
@@ -34,7 +34,7 @@ def test_retries_then_succeeds(monkeypatch):
             raise urllib.error.HTTPError("u", 503, "upstream", {}, None)
         return _FakeResp(ok)
 
-    monkeypatch.setattr(crm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(crm.transport, "urlopen", fake_urlopen)
     monkeypatch.setattr(crm.time, "sleep", lambda s: None)
     monkeypatch.setattr(crm, "load_key", lambda name: "test-key")
 
@@ -47,7 +47,7 @@ def test_gives_up_after_max_retries(monkeypatch):
     def always_503(req, timeout=None):
         raise urllib.error.HTTPError("u", 503, "upstream", {}, None)
 
-    monkeypatch.setattr(crm.urllib.request, "urlopen", always_503)
+    monkeypatch.setattr(crm.transport, "urlopen", always_503)
     monkeypatch.setattr(crm.time, "sleep", lambda s: None)
     monkeypatch.setattr(crm, "load_key", lambda name: "test-key")
 
@@ -65,7 +65,7 @@ def test_non_retryable_raises_immediately(monkeypatch):
         calls["n"] += 1
         raise urllib.error.HTTPError("u", 400, "bad request", {}, None)
 
-    monkeypatch.setattr(crm.urllib.request, "urlopen", always_400)
+    monkeypatch.setattr(crm.transport, "urlopen", always_400)
     monkeypatch.setattr(crm.time, "sleep", lambda s: None)
     monkeypatch.setattr(crm, "load_key", lambda name: "test-key")
 

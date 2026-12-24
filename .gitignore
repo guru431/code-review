@@ -10,6 +10,14 @@ patterns/CANDIDATES*.md
 *.pem
 *.key
 *.pfx
+*.p12
+**/runs/manual/decisions.json*
+**/runs/reparsed/*.json
+**/patterns/inactive.json
+**/patterns/.pending.json
+**/patterns/.catalog.lock
+**/redact-patterns.txt
+locks/
 *.log
 *.jsonl
 .claude/

@@ -98,7 +98,7 @@ def test_findings_writers_preserve_both_updates(tmp_path, monkeypatch, analysis_
 
     @contextlib.contextmanager
     def observe_lock(path, **kwargs):
-        assert kwargs["required"]
+        assert kwargs["wait"] > 0
         attempted.set()
         with lock(path, **kwargs):
             yield
@@ -130,7 +130,7 @@ def test_findings_writers_preserve_both_updates(tmp_path, monkeypatch, analysis_
 def test_writer_timeout_never_updates_journal_or_seen(tmp_path, monkeypatch):
     @contextlib.contextmanager
     def blocked(path, **kwargs):
-        assert kwargs["required"]
+        assert kwargs["wait"] > 0
         raise TimeoutError("busy")
         yield
 
@@ -149,6 +149,5 @@ def test_append_findings_refuses_non_utf8_file(tmp_path):
     finding = {"severity": "P2", "category": "bug", "file": "a.py", "lines": "1",
                "description": "новая находка", "suggestion": "починить"}
 
-    with pytest.raises(UnicodeDecodeError):
-        cr.append_findings_md(tmp_path, "demo", [finding])
+    assert cr.append_findings_md(tmp_path, "demo", [finding]) == []
     assert f.read_bytes() == raw

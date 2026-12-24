@@ -7,7 +7,7 @@ from pathlib import Path
 
 from crutils import (_under_findings_lock, atomic_write_text, existing_finding_hashes,
                      finding_hash, findings_header, first_section_offset,
-                     ideas_header, mask_secrets, split_findings_blocks)
+                     ideas_header, mask_secrets, split_findings_blocks, read_for_rewrite)
 
 _first_section_offset = first_section_offset
 
@@ -32,9 +32,26 @@ def idea_keys(text: str) -> set[str]:
         m = _IDEA_WHAT_RE.search(b)
         if m:
             keys.add(_idea_key(m.group(1)))
-        elif "·" in head:
+        if "·" in head:
             keys.add(_idea_key(re.sub(r"\s+\[P\d\]$", "", head.split("·", 1)[1])))
     return keys
+
+
+def known_ideas(project_dir):
+    keys = set()
+    for name in ("IDEAS.md", "IDEAS-archive.md"):
+        path = project_dir / name
+        if path.is_symlink():
+            raise ValueError(f"refusing to read linked {name}")
+        if path.is_file():
+            keys.update(idea_keys(read_for_rewrite(path) or ""))
+    return keys
+
+
+def duplicate_idea(desc, known):
+    desc = _mask(desc.strip())
+    head = desc[:60] + ("..." if len(desc) > 60 else "")
+    return _idea_key(desc) in known or _idea_key(head) in known
 
 
 @_under_findings_lock
@@ -45,8 +62,10 @@ def append_ideas_md(project_dir: Path, project_name: str, features: list[dict], 
     if f.is_symlink():
         raise ValueError("refusing to update linked IDEAS.md")
     header = ideas_header(project_name)
-    existing_text = f.read_text(encoding="utf-8") if f.exists() else ""
-    known = idea_keys(existing_text)
+    existing_text = read_for_rewrite(f) if f.exists() else ""
+    if existing_text is None:
+        return
+    known = known_ideas(project_dir)
     entries = []
     for x in features:
         desc = _mask(x.get("description", "").strip())
@@ -98,8 +117,11 @@ def append_analysis_findings_md(project_dir: Path, project_name: str,
     existing_hashes = existing_finding_hashes(f)
     existing_hashes.update(existing_finding_hashes(project_dir / "FINDINGS-archive.md", include_closed=True))
     if output != "artifact" and f.exists():
-        original = f.read_text(encoding="utf-8")
-        text = original
+        original = read_for_rewrite(f)
+        if original is None:
+            return []
+        text = original.replace("\r\n", "\n")
+        original = text
         for row in rows:
             key = finding_hash(row)
             if key not in existing_hashes:
@@ -136,7 +158,9 @@ def append_analysis_findings_md(project_dir: Path, project_name: str,
             f"**Proposal:** {sug}\n"
             f"**Status:** open\n\n"
         )
-    existing = f.read_text(encoding="utf-8") if f.exists() else header
+    existing = read_for_rewrite(f) if f.exists() else header
+    if existing is None:
+        return []
     if not existing.lstrip("\ufeff").startswith(_FINDINGS_HEADER_PREFIX):
         existing = header + existing
     off = _first_section_offset(existing)
@@ -177,7 +201,7 @@ def write_architecture_audit(wiki_projects_root: Path, project_name: str,
         body.append(f"{_mask(x.get('suggestion','').strip())}\n\n")
 
     from review_config import _state_rmw_lock
-    with _state_rmw_lock(page, required=True):
+    with _state_rmw_lock(page):
         if marker:
             if page.is_symlink():
                 raise ValueError("refusing to update linked report")

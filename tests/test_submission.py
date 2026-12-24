@@ -19,7 +19,7 @@ def test_mask_before_partition_and_numbering(monkeypatch):
     def capture(req, timeout):
         messages.extend(x["content"] for x in json.loads(req.data)["messages"])
         raise OSError("offline")
-    monkeypatch.setattr(review.urllib.request, "urlopen", capture)
+    monkeypatch.setattr(review.transport, "urlopen", capture)
     parts = greedy_partition([("a.py", source)], 32)
     # Keep both boundaries in the simulated request without a PEM header in the source.
     pem_label = "PRIVATE KEY"

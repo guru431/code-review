@@ -246,7 +246,7 @@ def test_main_promotes_rejects_and_keeps_pending(tmp_path, monkeypatch):
     cat_sig = sig.load_signatures(tmp_path / "cat.json")
     assert set(cat_sig["AP-003"]) == {h[0], h[1], h[2]}
     cand_sig = sig.load_signatures(tmp_path / "cand.json")
-    assert "Нет timeout у subprocess" not in cand_sig and "Опечатка cd~" in cand_sig
+    assert "Нет timeout у subprocess" not in cand_sig and "rejected:Опечатка cd~" in cand_sig
     assert built and sent == []
 
 

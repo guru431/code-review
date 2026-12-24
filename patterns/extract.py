@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Collect review logs and local evidence from projects allowed for pattern mining."""
-import argparse
 import posixpath
-from importlib import import_module
 import json
 import re
 import subprocess
@@ -15,16 +13,26 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from review_runtime import StatePaths
 from crutils import (atomic_write_text, finding_hash, mask_secrets, mask_structure,
                      project_root_hash)
 from review_config import (FEEDBACK_DIR, INTEGRATED, PATTERNS_DIR, PROJECTS_ROOT,
                            REGISTRY as PROJECT_REGISTRY, STATE_DIR, WIKI_PROJECTS, knowledge_allowed)
-from review_inputs import git_env, read_projects, strict_json, tr
+from review_inputs import run_git, read_projects, strict_json, tr
 
 LOGS_DIR = STATE_DIR / "logs"
 DATA_DIR = PATTERNS_DIR / "data"
 _PART_RE = re.compile(r"-part\d+of\d+$")
 _DATE_IN_NAME = re.compile(r"_(\d{4}-\d{2}-\d{2})(?:_p\d+of\d+)?(?:_[a-f0-9]{12,32})?\.(?:json|log)$")
+
+
+def runtime_paths(runtime):
+    patterns = runtime.home / "patterns"
+    return dict(PATTERNS_DIR=patterns, DATA_DIR=patterns / "data", LOGS_DIR=runtime.home / "logs",
+                PROJECT_REGISTRY=runtime.registry, WIKI_PROJECTS=runtime.home / "wiki")
+
+
+state_paths = StatePaths(globals(), runtime_paths)
 
 
 @lru_cache(maxsize=2)
@@ -36,14 +44,19 @@ def _snapshot(path, stamp):
 
 def snapshot():
     try:
-        stamp = PROJECT_REGISTRY.stat().st_mtime_ns
+        stamp = state_paths.PROJECT_REGISTRY.stat().st_mtime_ns
     except FileNotFoundError:
         stamp = None
-    return _snapshot(PROJECT_REGISTRY, stamp)
+    return _snapshot(state_paths.PROJECT_REGISTRY, stamp)
 
 
 def registered_projects():
     return snapshot()[1]
+
+
+def permission_snapshot():
+    from patterns.store import load
+    return snapshot(), load(state_paths.DATA_DIR / "revoked.json", [])
 
 
 def owner(project, label):
@@ -61,7 +74,6 @@ def owner(project, label):
     return deepest[0]
 
 
-@lru_cache(maxsize=1)
 def nested_projects() -> dict[str, str]:
     registered = {}
     for name, path in registered_projects().items():
@@ -75,6 +87,12 @@ def nested_projects() -> dict[str, str]:
 
 
 def allowed(project: str) -> bool:
+    from patterns.store import load
+    root = registered_projects().get(project)
+    if root is None and INTEGRATED:
+        root = PROJECTS_ROOT / project
+    if root and project_root_hash(root) in load(state_paths.DATA_DIR / "revoked.json", []):
+        return False
     if not INTEGRATED:
         meta = snapshot()[0].get(project, {})
         return meta.get("allow_patterns") is True and meta.get("privacy") != "private"
@@ -168,7 +186,7 @@ def parse_log(path: Path, *, roots: dict[str, str] | None = None) -> list[dict]:
         project = roots.get(str(data.get("project_root_hash", "")))
     if not project:
         return []
-    crm = import_module("code-review-multi")
+    import review_core as crm
     parsed = data.get("parsed")
     if not isinstance(parsed, dict) or not isinstance(parsed.get("findings"), list):
         # Older scheduled runs only stored a raw model response.
@@ -196,10 +214,9 @@ def parse_log(path: Path, *, roots: dict[str, str] | None = None) -> list[dict]:
     ts = ts or (dates[-1] if dates else "")
     out = []
     for rf in parsed["findings"]:
-        if (not crm.valid_review_finding(rf) or rf.get("verification") == "unverified"
-                or isinstance(rf.get("_suppress"), list) and "skip" in rf["_suppress"]):
+        if not crm.valid_review_finding(rf) or not crm.is_active(rf):
             continue
-        label = posixpath.normpath(rf["file"].replace("\\", "/"))
+        label = posixpath.normpath(rf["file"].removesuffix(" [index]").replace("\\", "/"))
         project_name = owner(project, label) if roots is not None else project
         if not project_name:
             continue
@@ -209,9 +226,17 @@ def parse_log(path: Path, *, roots: dict[str, str] | None = None) -> list[dict]:
             if crm._review_excluded(resolved):
                 continue
             label = resolved.relative_to(reg[project_name]).as_posix()
+        fingerprint = data.get("project_root_hash", "")
+        if roots is not None:
+            fingerprint = project_root_hash(reg[project_name])
+        elif INTEGRATED:
+            base = registered_projects().get(project_name, PROJECTS_ROOT / project_name)
+            fingerprint = project_root_hash(base)
+            if crm._review_excluded(base / label.removeprefix(project_name + "/")):
+                continue
         out.append({
             "project": project_name,
-            "project_root_hash": project_root_hash(reg[project_name]) if roots is not None else "",
+            "project_root_hash": fingerprint if (roots is not None or INTEGRATED) else "",
             "file": label,
             "line": parse_line(rf.get("lines")),
             "severity": str(rf.get("severity") or "").strip() or "P3",
@@ -232,7 +257,7 @@ def collect(logs_dir: Path, since_days: int, now: datetime | None = None, *,
     if since_days < 0:
         raise ValueError("--since must be non-negative")
     cutoff = (now or datetime.now()).timestamp() - since_days * 86400
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     out: list[dict] = []
     # Include interactive and scheduled runs but skip diagnostic dumps.
     sources = (sorted(Path(logs_dir).glob("multi-review_*.log"))
@@ -246,7 +271,7 @@ def collect(logs_dir: Path, since_days: int, now: datetime | None = None, *,
                     continue
             except (ValueError, OverflowError, OSError):
                 continue
-            key = (f["project"], f["model"], f["line"], finding_hash(f))
+            key = (f["project"], f["model"], finding_hash(f))
             if key in seen:
                 continue
             seen.add(key)
@@ -257,69 +282,74 @@ def collect(logs_dir: Path, since_days: int, now: datetime | None = None, *,
 def build_stats(findings: list[dict]) -> dict:
     return {
         "total": len(findings),
-        "by_category": dict(Counter(f["category"] for f in findings)),
+        "by_category": dict(Counter(f.get("category", "bug") for f in findings)),
         "by_project": dict(Counter(f["project"] for f in findings)),
-        "by_model": dict(Counter(f["model"] for f in findings)),
+        "by_model": dict(Counter(f.get("model", "unknown") for f in findings)),
     }
 
 
 def parse_removed_blocks(diff_text: str) -> list[str]:
     """Return removed level-two Markdown sections from a Git patch."""
-    blocks, cur = [], None
-    for line in diff_text.splitlines():
-        if line.startswith("-## "):
-            if cur is not None:
-                blocks.append("\n".join(cur))
-            cur = [line[1:]]
-        elif cur is not None and line.startswith("-"):
-            cur.append(line[1:])
-        elif cur is not None:
-            blocks.append("\n".join(cur))
-            cur = None
-    if cur is not None:
-        blocks.append("\n".join(cur))
+    from crutils import split_findings_blocks
+    blocks = []
+    for patch in re.split(r"(?m)^(?:diff --git |@@).*?$", diff_text):
+        old, removed = [], set()
+        offset = 0
+        for line in patch.splitlines():
+            if line.startswith(("--- ", "+++ ")) or not line.startswith(("-", " ")):
+                continue
+            if line.startswith("-## "):
+                removed.add(offset)
+            old.append(line[1:] + "\n")
+            offset += len(line)
+        head, sections = split_findings_blocks("".join(old))
+        offset = len(head)
+        for section in sections:
+            if offset in removed:
+                blocks.append(section.rstrip())
+            offset += len(section)
     return blocks
 
 
 def fix_id(record):
-    return finding_hash({"file": record["project_root_hash"] + record["commit"],
+    return finding_hash({"file": (record.get("project_root_hash") or "") + record["commit"],
                          "description": record["title"]})
 
 
 def build_fixed_corpus(since_days=180) -> list[dict]:
+    import review_core as crm
+    from crutils import _closed_disposition
     corpus: list[dict] = []
     permitted = set(mining_roots().values()) if not INTEGRATED else None
     for name, d in registered_projects().items():
         if (permitted is not None and name not in permitted) or not allowed(name):
             continue
-        if not (d / ".git").exists():
+        if (not (d / ".git").exists() or crm._review_excluded(d / "FINDINGS.md")
+                or crm._review_excluded(d / "FINDINGS-archive.md")
+                or any(other != d and other.is_relative_to(d) and not allowed(key)
+                       for key, other in registered_projects().items())):
             continue
         try:
-            r = subprocess.run(["git", "-C", str(d), "log", f"--since={since_days} days ago",
-                                "--format=commit %H", "-p", "--no-ext-diff",
-                                "--no-textconv", "--", "FINDINGS.md", "FINDINGS-archive.md"],
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=90, env=git_env())
+            r = run_git(d, "log", f"--since={since_days} days ago", "--format=commit %H",
+                        "-p", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U1000000",
+                        "--", "FINDINGS.md", "FINDINGS-archive.md", timeout=90, decode_stdout="replace")
         except (OSError, subprocess.SubprocessError):
             continue
         if r.returncode:
             continue
-        if any(other != d and other.is_relative_to(d) and not allowed(key)
-               for key, other in registered_projects().items()):
-            continue  # Free-form journals cannot reliably attribute text to a nested owner.
         for patch in re.split(r"(?m)(?=^commit [a-f0-9]{40,64}$)", r.stdout):
             commit = re.match(r"commit ([a-f0-9]{40,64})", patch)
             sections = re.split(r"(?m)(?=^diff --git )", patch)
-            archived = {line[4:].strip() for section in sections
-                        if section.startswith("diff --git a/FINDINGS-archive.md ")
-                        for line in section.splitlines() if line.startswith("+## ")}
-            changes = "\n".join(section for section in sections
-                                if not section.startswith("diff --git a/FINDINGS-archive.md "))
+            def is_archive(section):
+                return re.match(r"^diff --git (?:[^/ ]+/)?FINDINGS-archive\.md ", section)
+            archived = {line[4:].strip() for section in sections if is_archive(section)
+                        for line in section.splitlines() if line.startswith(("+## ", " ## "))}
+            changes = "\n".join(section for section in sections if not is_archive(section))
             for block in parse_removed_blocks(changes):
                 b = mask_secrets(block)
                 title = b.splitlines()[0].lstrip("# ").strip()
                 status = "removed"
-                if re.search(r"(?mi)^-?\*\*(Status|Статус):\*\*\s*(wontfix|deferred)", b):
+                if _closed_disposition(block) == "archive":
                     status = "declined"
                 elif block.splitlines()[0][3:].strip() in archived:
                     status = "archived"
@@ -331,12 +361,13 @@ def build_fixed_corpus(since_days=180) -> list[dict]:
                                "title": title, "text": b[:600]})
     if not INTEGRATED:
         return corpus
-    for p in WIKI_PROJECTS.glob("*/incident-*.md"):
-        if not knowledge_allowed(p.parent.name):
+    for p in state_paths.WIKI_PROJECTS.glob("*/incident-*.md"):
+        if not allowed(p.parent.name):
             continue
         txt = mask_secrets(p.read_text(encoding="utf-8", errors="replace"))
         txt = re.sub(r"\A---\n.*?\n---\n\s*", "", txt, flags=re.S)
-        corpus.append({"source": "incident", "project": p.parent.name,
+        project = registered_projects().get(p.parent.name, PROJECTS_ROOT / p.parent.name)
+        corpus.append({"source": "incident", "project": p.parent.name, "project_root_hash": project_root_hash(project),
                        "title": (txt.splitlines()[0].lstrip("# ").strip() if txt else p.stem),
                        "text": txt[:400]})
     if FEEDBACK_DIR is None:
@@ -360,19 +391,16 @@ def write_dataset(findings, fixed, stats, data_dir: Path) -> None:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="review.py patterns extract",
-        description=tr("Collect eligible logs and Git evidence locally. Writes a private dataset.",
-                              "Локальный сбор разрешённых замечаний и истории Git. Записывает закрытый набор данных."))
-    ap.add_argument("--since", type=int, default=60, help=tr("Look back N days (default: 60)", "Период в днях (по умолчанию 60)"))
-    args = ap.parse_args(argv)
-    read_projects(PROJECT_REGISTRY)
-    findings = [f for f in collect(LOGS_DIR, args.since, for_mining=True) if allowed(f["project"])]
+    from review import pattern_args
+    args = pattern_args("extract", argv)
+    read_projects(state_paths.PROJECT_REGISTRY)
+    findings = [f for f in collect(state_paths.LOGS_DIR, args.since, for_mining=True) if allowed(f["project"])]
     fixed = build_fixed_corpus(args.since)
     stats = build_stats(findings)
-    write_dataset(findings, fixed, stats, DATA_DIR)
+    write_dataset(findings, fixed, stats, state_paths.DATA_DIR)
     git_fixed = sum(1 for c in fixed if c["source"] == "findings-git")
     print(f"findings={stats['total']} fixed_total={len(fixed)} "
-          f"(findings-git={git_fixed}) → {DATA_DIR}", file=sys.stderr)
+          f"(findings-git={git_fixed}) → {state_paths.DATA_DIR}", file=sys.stderr)
     if git_fixed == 0:
         print("No matching Git history. Promotion may need more than one model family.", file=sys.stderr)
     return 0

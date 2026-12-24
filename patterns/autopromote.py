@@ -6,9 +6,9 @@ to compare the matches, then apply deterministic thresholds. Duplicates
 share signatures with the matched pattern. Model-only confirmations
 remain hypotheses and cannot influence subsequent reviews.
 """
-import argparse
 import json
 import math
+from collections import Counter
 import posixpath
 import re
 import sys
@@ -18,8 +18,11 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from review_runtime import StatePaths
 from crutils import finding_hash, atomic_write_text, mask_secrets, mask_structure
 from patterns import extract, promote, store
+from patterns.evidence import family, project_groups, summarize_evidence, normalize
+from crutils import _markdown_lines
 from patterns.catalog_build import gate_violations
 from patterns import signatures as sig
 from patterns.catalog_build import build as build_catalog, initialize_catalog, parse_catalog
@@ -51,11 +54,21 @@ _ARCHIVE_HEAD = ("# Candidates archive\n\n"
                  "Keep their signatures to avoid repeated synthesis.\n")
 
 
+def runtime_paths(runtime):
+    patterns = runtime.home / "patterns"
+    return dict(PATTERNS_DIR=patterns, CANDIDATES_MD=patterns / "CANDIDATES.md",
+                CATALOG_MD=patterns / "CATALOG.md", ARCHIVE_MD=patterns / "CANDIDATES-archive.md",
+                LOG_PATH=runtime.home / "logs" / LOG_PATH.name, REGISTRY=runtime.registry)
+
+
+state_paths = StatePaths(globals(), runtime_paths)
+
+
 def _log(line: str) -> None:
     print(line, file=sys.stderr)
     try:
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with LOG_PATH.open("a", encoding="utf-8") as fh:
+        state_paths.LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with state_paths.LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}\n")
     except OSError:
         pass
@@ -69,35 +82,8 @@ def _allowed(project: str) -> bool:
     return extract.allowed(project)
 
 
-def family(model: str) -> str:
-    m = (model or "").lower().rsplit("/", 1)[-1]
-    for prefix, fam in (("glm", "glm"), ("dsflash", "deepseek"), ("dspro", "deepseek"),
-                        ("deepseek", "deepseek"), ("kimi", "kimi"), ("minimax", "minimax"),
-                        ("qwen", "qwen"), ("gpt", "gpt"), ("claude", "claude"), ("gemini", "gemini")):
-        if m.startswith(prefix):
-            return fam
-    return ""
-
-
 def families(findings) -> set:
     return {fam for fam in (f.get("family") or family(f.get("model")) for f in findings) if fam}
-
-
-def project_groups(path=None) -> dict:
-    """Treat nested projects as a single independent source."""
-    try:
-        projects = json.loads(Path(path or REGISTRY).read_text(encoding="utf-8"))["projects"]
-    except (OSError, json.JSONDecodeError, KeyError, TypeError):
-        return {}
-    if not isinstance(projects, dict):
-        return {}
-    roots = {name: str((Path(path or REGISTRY).parent / p["path"].replace("\\", "/")).resolve()).replace("\\", "/").lower()
-             for name, p in projects.items() if isinstance(p, dict)}
-    out = {}
-    for name, root in roots.items():
-        parents = [n for n, r in roots.items() if n != name and r and root.startswith(r + "/")]
-        out[name] = min(parents, key=lambda n: len(roots[n])) if parents else name
-    return out
 
 
 _CAND = re.compile(r"^- \*\*(?P<title>.+?)\*\* \[(?P<plat>[^\]]+)\] \[(?P<sev>P[123])\] — (?P<rest>.*)$")
@@ -105,7 +91,7 @@ _CAND = re.compile(r"^- \*\*(?P<title>.+?)\*\* \[(?P<plat>[^\]]+)\] \[(?P<sev>P[
 
 def parse_candidates(md: str) -> list[dict]:
     out = []
-    for line in md.splitlines():
+    for _, line in _markdown_lines(md):
         m = _CAND.match(line.strip())
         if not m:
             continue
@@ -154,8 +140,8 @@ class Index:
 
     def search(self, query: set, k: int, exclude=(), min_score: float | None = None) -> list[int]:
         min_score = MIN_SCORE if min_score is None else min_score
-        if len(self.docs) <= 6:
-            hits = [(len(doc & query) / max(1, len(doc | query)), i)
+        if len(self.docs) <= 10:
+            hits = [(len(doc & query) / max(1, min(len(doc), len(query))), i)
                     for i, doc in enumerate(self.docs) if i not in exclude and len(doc & query) >= 3]
             return [i for score, i in sorted(hits, reverse=True) if score >= 0.4][:k]
         scores = {}
@@ -283,10 +269,16 @@ def decide(cand, g, v, findings, catalog_ids, groups=None) -> dict:
     dup = str(v.get("duplicate_of") or "").strip()
     matched = _pick(v.get("same_problem"), g["evidence"], "F")
     if dup in catalog_ids:
-        return {"action": "duplicate", "ap": dup, "matched": matched, "reason": reason,
+        action = {"action": "duplicate", "ap": dup}
+    elif re.fullmatch(r"C\d+", dup):
+        action = {"action": "dup_candidate", "of": dup}
+    else:
+        action = None
+    if action:
+        members = _pick(v.get("members"), g.get("shown", g["members"][:6]), "M")
+        return {**action, "matched": matched, "reason": reason,
+                "conf": [findings[i] for i in sorted(set(members + matched))],
                 "fixed": _pick(v.get("fixed"), g["fixed"], "X")}
-    if re.fullmatch(r"C\d+", dup):
-        return {"action": "dup_candidate", "of": dup, "matched": matched, "reason": reason}
     if dup:
         return {"action": "pending", "reason": "unknown duplicate reference"}
     if type(v.get("generalizable")) is not bool:
@@ -301,15 +293,12 @@ def decide(cand, g, v, findings, catalog_ids, groups=None) -> dict:
     members = _pick(v["members"], shown, "M") if "members" in v else ([] if cand.get("id") else shown)
     conf = [findings[i] for i in sorted(set(members) | set(matched))]
     fixed_ids = _pick(v.get("fixed"), g["fixed"], "X")
-    files = {(groups.get(f["project"], f["project"]),
-              posixpath.normpath(f["file"].replace("\\", "/")).casefold()) for f in conf}
-    dirs = {(p, posixpath.dirname(label)) for p, label in files}
-    projects = {p for p, _ in files}
-    n_findings, n_projects, n_dirs = len(files), len(projects), len(dirs)
-    fams = families(conf)
+    info = summarize_evidence(conf, fixed_ids, groups)
+    n_findings, n_projects, n_dirs = info["locations"], info["projects"], info["directories"]
+    fams = info["families"]
     fields = all(isinstance(v.get(k), str) and v[k].strip()
                  for k in ("title", "symptom", "detect", "avoid"))
-    if (n_projects >= 2 or n_dirs >= 3) and (fixed_ids or len(fams) >= 2) and fields:
+    if (info["can_verify"] or info["can_hypothesize"]) and fields:
         return {"action": "promote", "matched": matched, "fixed": fixed_ids, "conf": conf,
                 "directories": n_dirs, "freq": (n_findings, n_projects, len(fams), bool(fixed_ids)), "reason": reason}
     return {"action": "pending",
@@ -352,7 +341,7 @@ def archive(entries: list[str], path: Path = None) -> None:
     """Prepend archived decisions below the file header."""
     if not entries:
         return
-    path = Path(path or ARCHIVE_MD)
+    path = Path(path or state_paths.ARCHIVE_MD)
     try:
         txt = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -368,49 +357,54 @@ def merge_signature(cat: dict, cand: dict, ap_id: str, title: str, extra_hashes)
 
 
 def record_evidence(ap_id, decision, findings, fixed, members, key):
-    path = PATTERNS_DIR / "data/evidence.json"
+    path = state_paths.PATTERNS_DIR / "data/evidence.json"
     records = store.load(path, {})
     rec = records.setdefault(ap_id, {"sources": [], "fixes": []})
-    for f in decision.get("conf", [findings[i] for i in members + decision.get("matched", [])]):
-        source = {"hash": sig.observation(f), "root": f.get("project_root_hash"), "project": f["project"],
-                  "directory": posixpath.dirname(posixpath.normpath(f["file"].replace("\\", "/"))),
-                  "model": family(f["model"]), "file": f["file"], "candidate": key}
+    for f in decision.get("conf", []):
+        path_label = normalize(f["file"])
+        source = {"hash": sig.observation(f), "legacy": finding_hash(f), "model_id": f["model"],
+                  "root": f.get("project_root_hash"), "project": f["project"],
+                  "directory": posixpath.dirname(path_label),
+                  "model": family(f["model"]), "file": path_label, "candidate": key}
         if source not in rec["sources"]:
             rec["sources"].append(source)
     for i in decision.get("fixed", []):
         x = fixed[i]
-        ref = {"root": x.get("project_root_hash"), "commit": x.get("commit"), "candidate": key}
+        ref = {"root": x.get("project_root_hash"), "project": x["project"],
+               "commit": x.get("commit"), "candidate": key}
+        if x.get("commit"):
+            ref["id"] = extract.fix_id(x)
         if ref not in rec["fixes"]:
             rec["fixes"].append(ref)
-            rec["recheck"] = decision["action"] == "duplicate"
+            rec["recheck"] = decision["action"] in ("duplicate", "dup_candidate")
     store.save(path, records)
 
 
 def main(argv=None, llm=None) -> int:
-    ap = argparse.ArgumentParser(prog="review.py patterns promote",
-        description=tr("Ask the model to review evidence and update the local catalog.",
-                       "Отправить модели свидетельства и обновить локальный каталог."))
-    ap.add_argument("--since", type=int, default=180, help=tr("Look back N days (default: 180)", "Период в днях (по умолчанию 180)"))
-    ap.add_argument("--dry-run", action="store_true", help=tr("Inspect evidence without model calls or writes", "Проверка свидетельств без запросов и записи"))
-    args = ap.parse_args(argv)
+    from review import pattern_args
+    args = pattern_args("promote", argv)
     llm = llm or _default_llm
 
-    if not CANDIDATES_MD.exists():
+    from patterns.requests import preview
+    if not state_paths.CANDIDATES_MD.exists():
+        if preview(args, [], "No candidates", platforms={}, waiting=[], unknown_models=[]):
+            return 0
         print(tr("No candidates. Run refresh first.", "Кандидатов нет. Выполните patterns refresh."), file=sys.stderr)
         return 0
-    snapshot = extract.snapshot()
-    cands = parse_candidates(CANDIDATES_MD.read_text(encoding="utf-8"))
-    findings = [f for f in extract.collect(extract.LOGS_DIR, args.since, for_mining=True)
+    snapshot = extract.permission_snapshot()
+    cands = parse_candidates(state_paths.CANDIDATES_MD.read_text(encoding="utf-8"))
+    findings = [f for f in extract.collect(extract.state_paths.LOGS_DIR, args.since, for_mining=True)
                 if _allowed(f["project"])]
-    confirmed = store.load(PATTERNS_DIR / "data/confirmed.json", [])
+    confirmed = store.load(state_paths.PATTERNS_DIR / "data/confirmed.json", [])
     fixed = [x for x in extract.build_fixed_corpus(args.since)
-             if _allowed(x["project"]) and (x["source"] == "incident" or
+             if x.get("status") not in ("declined", "archived") and _allowed(x["project"]) and (x["source"] == "incident" or
              (x.get("commit") and extract.fix_id(x) in confirmed))]
     by_hash = {}
     for i, f in enumerate(findings):
         by_hash.setdefault(finding_hash(f), []).append(i)
         by_hash.setdefault(sig.observation(f), []).append(i)
-    csig = sig.load_signatures(sig.CANDIDATE_SIG)
+        by_hash.setdefault(sig.legacy_observation(f), []).append(i)
+    csig = sig.load_signatures(sig.state_paths.CANDIDATE_SIG)
     groups = project_groups()
     if INTEGRATED:
         # Legacy manual runs identify nested projects by relative path.
@@ -418,50 +412,69 @@ def main(argv=None, llm=None) -> int:
             if name in groups:
                 groups[relative] = groups[name]
     f_index = Index([f["description"] for f in findings])
-    x_index = Index([x["text"] for x in fixed]) if fixed else None
+    x_index = Index([re.sub(r"(?m)^\*\*\w+:\*\*", "", x["text"]) for x in fixed]) if fixed else None
 
     gathered = [(c, gather(c, findings, by_hash, csig, f_index, x_index)) for c in cands]
     todo = sorted([(c, g) for c, g in gathered if g["possible"]], key=lambda cg: cg[0]["platform"])
-    cursor = PATTERNS_DIR / "data/promote-next.json"
+    cursor = state_paths.PATTERNS_DIR / "data/promote-next.json"
     start_key = store.load(cursor, None)
     index = next((i for i, (c, _) in enumerate(todo) if sig.candidate_id(c) == start_key), 0)
     todo = todo[index:] + todo[:index]
     summary = (f"candidates={len(cands)} findings={len(findings)} fixed={len(fixed)} "
                f"ready={len(todo)} waiting={len(cands) - len(todo)}")
-    if args.dry_run:
-        print(summary)
-        for c, g in todo[:10]:
-            print(f"  {c['title'][:70]} | members={len(g['members'])} evidence={len(g['evidence'])} "
-                  f"fixed={len(g['fixed'])}")
-        return 0
-    _log(summary)
-    with store.transaction(PATTERNS_DIR, [CATALOG_MD]):
-        initialize_catalog(CATALOG_MD)
-    catalog_md = CATALOG_MD.read_text(encoding="utf-8")
-    cat_sig = sig.load_signatures(sig.CATALOG_SIG)
-    stats = {"promote": [], "duplicate": 0, "reject": 0, "pending": 0}
-    archived, calls, failed = [], 0, 0
-    today = datetime.now().strftime("%Y-%m-%d")
-    for start in range(0, len(todo), BATCH):
-        if calls >= MAX_CALLS:
-            store.save(cursor, sig.candidate_id(todo[start][0]))
-            _log(f"Request limit {MAX_CALLS} reached. Deferring {len(todo) - start} candidates.")
-            break
+    from patterns.catalog_build import SEED
+    inactive = set(store.load(state_paths.PATTERNS_DIR / "inactive.json", []))
+    catalog_md = (state_paths.CATALOG_MD if state_paths.CATALOG_MD.exists() or INTEGRATED else SEED).read_text(encoding="utf-8")
+    if not parse_catalog(catalog_md):
+        raise ValueError("Empty catalog")
+    if violations := gate_violations(catalog_md):
+        raise ValueError(", ".join(violations))
+    pats = [p for p in parse_catalog(catalog_md) if p["id"] not in inactive]
+    catalog_titles = [f"{p['id']} · {p['title']} — {_one_line(p['detect'])[:160]}" for p in pats]
+    catalog_ids = {p["id"] for p in pats}
+    p_index = Index([f"{p['title']} {p['symptom']} {p['detect']}" for p in pats])
+    limit = min(MAX_CALLS, args.max_requests or MAX_CALLS)
+    prompts = []
+    for start in range(0, min(len(todo), limit * BATCH), BATCH):
         batch = todo[start:start + BATCH]
-        # Compare both title and detection rule to catch paraphrases.
-        pats = parse_catalog(catalog_md)
-        catalog_titles = [f"{p['id']} · {p['title']} — {_one_line(p['detect'])[:160]}" for p in pats]
-        catalog_ids = {p["id"] for p in pats}
-        p_index = Index([f"{p['title']} {p['symptom']} {p['detect']}" for p in pats])
         for c, g in batch:
             g["shown"] = diverse(g["members"], findings, groups)
             g["near"] = [f"{pats[i]['id']} · {pats[i]['title']}" for i in
                          p_index.search(tokens(c["title"] + " " + c["detect"]), NEAR_K, min_score=NEAR_MIN)]
+        prompts.append(build_prompt(batch, findings, fixed, catalog_titles))
+    waiting = []
+    for c, g in gathered:
+        if not g["possible"]:
+            names = [findings[i]["model"] for i in g["members"] + g["evidence"]]
+            waiting.append(dict(candidate=sig.candidate_id(c), reason="no confirmed fix or second model family",
+                                unknown_models=sorted({m for m in names if not family(m)})))
+    if preview(args, prompts, summary, platforms=dict(Counter(c["platform"] for c in cands)),
+               waiting=waiting, unknown_models=sorted({f["model"] for f in findings if not family(f["model"])}),
+               deferred=max(0, len(todo) - limit * BATCH)):
+        return 0
+    _log(summary)
+    with store.transaction(state_paths.PATTERNS_DIR, [state_paths.CATALOG_MD]):
+        initialize_catalog(state_paths.CATALOG_MD)
+    cat_sig = sig.load_signatures(sig.state_paths.CATALOG_SIG)
+    stats = {"promote": [], "duplicate": 0, "reject": 0, "pending": 0}
+    archived, calls, failed = [], 0, 0
+    today = datetime.now().strftime("%Y-%m-%d")
+    for start in range(0, len(todo), BATCH):
+        if calls >= limit:
+            store.save(cursor, sig.candidate_id(todo[start][0]))
+            _log(f"Request limit {limit} reached. Deferring {len(todo) - start} candidates.")
+            break
+        batch = todo[start:start + BATCH]
+        if (state_paths.CATALOG_MD.read_text(encoding="utf-8") != catalog_md
+                or set(store.load(state_paths.PATTERNS_DIR / "inactive.json", [])) != inactive):
+            store.save(cursor, sig.candidate_id(todo[start][0]))
+            _log("Catalog changed, restart promotion")
+            return 2
         calls += 1
-        if extract.snapshot() != snapshot:
+        if extract.permission_snapshot() != snapshot:
             raise ValueError("Project permissions changed, restart promotion")
         try:
-            verdicts = parse_verdicts(llm(build_prompt(batch, findings, fixed, catalog_titles), 600))
+            verdicts = parse_verdicts(llm(prompts[start // BATCH], 600))
         except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError):
             verdicts = None
         if verdicts is None or set(verdicts) != {f"C{i+1}" for i in range(len(batch))}:
@@ -469,18 +482,23 @@ def main(argv=None, llm=None) -> int:
             _log(f"Batch {start // BATCH + 1} failed. Retaining {len(batch)} candidates.")
             stats["pending"] += len(batch)
             continue
-        paths = [CATALOG_MD, CANDIDATES_MD, ARCHIVE_MD, sig.CATALOG_SIG, sig.CANDIDATE_SIG,
-                 PATTERNS_DIR / "data/evidence.json"]
-        with store.transaction(PATTERNS_DIR, paths):
-            latest = sig.load_signatures(sig.CANDIDATE_SIG)
-            queued = parse_candidates(CANDIDATES_MD.read_text(encoding="utf-8"))
-            if (catalog_md != CATALOG_MD.read_text(encoding="utf-8")
+        paths = [state_paths.CATALOG_MD, state_paths.CANDIDATES_MD, state_paths.ARCHIVE_MD, sig.state_paths.CATALOG_SIG, sig.state_paths.CANDIDATE_SIG,
+                 state_paths.PATTERNS_DIR / "data/evidence.json"]
+        with store.transaction(state_paths.PATTERNS_DIR, paths):
+            if extract.permission_snapshot() != snapshot:
+                raise ValueError("Project permissions changed, restart promotion")
+            latest = sig.load_signatures(sig.state_paths.CANDIDATE_SIG)
+            queued = parse_candidates(state_paths.CANDIDATES_MD.read_text(encoding="utf-8"))
+            if (catalog_md != state_paths.CATALOG_MD.read_text(encoding="utf-8")
+                    or set(store.load(state_paths.PATTERNS_DIR / "inactive.json", [])) != inactive
                     or any(c not in queued for c, g in batch)
                     or any(latest.get(sig.candidate_id(c)) != csig.get(sig.candidate_id(c)) for c, g in batch)):
-                failed += 1
-                continue
+                stats["pending"] += len(batch)
+                store.save(cursor, sig.candidate_id(batch[0][0]))
+                _log("Catalog or candidates changed, restart promotion")
+                return 2
             csig = latest
-            cat_sig = sig.load_signatures(sig.CATALOG_SIG)
+            cat_sig = sig.load_signatures(sig.state_paths.CATALOG_SIG)
             remove = []
             promoted_here = {}
             decisions = [(f"C{n}", c, g, verdicts.get(f"C{n}")) for n, (c, g) in enumerate(batch, 1)]
@@ -501,10 +519,10 @@ def main(argv=None, llm=None) -> int:
                         act = "pending"
                         d = {"action": "pending", "reason": f"duplicate of pending {d['of']}"}
                 if act == "promote":
-                    ap_id = promote.next_ap_id(catalog_md + "\n" + "\n".join(cat_sig))
+                    ap_id = promote.next_ap_id(catalog_md, cat_sig)
                     block, section = make_block(ap_id, c, v, d, fixed)
-                    promote.append_pattern(CATALOG_MD, block, section=section)
-                    catalog_md = CATALOG_MD.read_text(encoding="utf-8")
+                    promote.append_pattern(state_paths.CATALOG_MD, block, section=section)
+                    catalog_md = state_paths.CATALOG_MD.read_text(encoding="utf-8")
                     merge_signature(cat_sig, csig, ap_id, key, ev_hashes)
 
                     record_evidence(ap_id, d, findings, fixed, g["members"], key)
@@ -522,6 +540,7 @@ def main(argv=None, llm=None) -> int:
                     _log(f"DUPLICATE «{c['title']}» → {d['ap']}")
                 elif act == "reject":
                     archived.append(f"- {today} · **{c['title']}** [{c['platform']}] — {_one_line(d['reason'])}")
+                    sig.reject(key, csig)
                     stats["reject"] += 1
                     _log(f"REJECT «{c['title']}»: {_one_line(d['reason'])}")
                 else:
@@ -533,14 +552,16 @@ def main(argv=None, llm=None) -> int:
             if violations:
                 raise ValueError(", ".join(violations))
             archive(archived)
-            sig.save_signatures(sig.CATALOG_SIG, cat_sig)
-            sig.save_signatures(sig.CANDIDATE_SIG, csig)
+            sig.save_signatures(sig.state_paths.CATALOG_SIG, cat_sig)
+            sig.save_signatures(sig.state_paths.CANDIDATE_SIG, csig)
             for key in remove:
-                promote.remove_candidate(CANDIDATES_MD, key)
+                promote.remove_candidate(state_paths.CANDIDATES_MD, key)
             archived = []
-    with store.transaction(PATTERNS_DIR, [PATTERNS_DIR / "catalog.json", PATTERNS_DIR / "known-antipatterns.md"]):
-        build_catalog(CATALOG_MD, PATTERNS_DIR)
-    bad = gate_violations(CATALOG_MD.read_text(encoding="utf-8"))
+    else:
+        cursor.unlink(missing_ok=True)
+    with store.transaction(state_paths.PATTERNS_DIR, [state_paths.PATTERNS_DIR / "catalog.json", state_paths.PATTERNS_DIR / "known-antipatterns.md"]):
+        build_catalog(state_paths.CATALOG_MD, state_paths.PATTERNS_DIR)
+    bad = gate_violations(state_paths.CATALOG_MD.read_text(encoding="utf-8"))
     msg = (f"Promoted {len(stats['promote'])}, duplicates {stats['duplicate']}, "
            f"rejected {stats['reject']}, waiting {stats['pending'] + len(cands) - len(todo)}, "
            f"deferred {max(0, len(todo) - calls * BATCH)}, model calls {calls}, failed {failed}")

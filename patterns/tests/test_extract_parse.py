@@ -8,7 +8,6 @@ def test_normalize_target(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "PROJECTS_ROOT", tmp_path)
     monkeypatch.setattr(extract, "registered_projects",
                         lambda: {f"site-{n}": tmp_path / "site" / n for n in ("one", "two", "three")})
-    monkeypatch.setattr(extract, "nested_projects", extract.nested_projects.__wrapped__)
     assert normalize_target("example-part1of3") == "example"
     assert normalize_target("tools/helpers-part1of2") == "tools"
     assert normalize_target("sample") == "sample"

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Group eligible review findings into potential catalog entries."""
-import argparse
 import hashlib
 import json
 import re
@@ -11,6 +10,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from review_runtime import StatePaths
 from crutils import finding_hash, atomic_write_text, mask_secrets
 from patterns import extract, store
 from patterns import signatures as sig
@@ -22,11 +22,20 @@ CANDIDATES_MD = PATTERNS_DIR / "CANDIDATES.md"
 LOG_PATH = STATE_DIR / "logs" / f"refresh_{datetime.now():%Y-%m-%d}.log"
 
 
+def runtime_paths(runtime):
+    patterns = runtime.home / "patterns"
+    return dict(PATTERNS_DIR=patterns, CANDIDATES_MD=patterns / "CANDIDATES.md",
+                LOG_PATH=runtime.home / "logs" / LOG_PATH.name)
+
+
+state_paths = StatePaths(globals(), runtime_paths)
+
+
 def _log(line: str) -> None:
     print(line, file=sys.stderr)
     try:
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with LOG_PATH.open("a", encoding="utf-8") as fh:
+        state_paths.LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with state_paths.LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}\n")
     except OSError:
         pass
@@ -37,7 +46,8 @@ def _default_llm(prompt, timeout=600):
 
 
 def find_new(findings, dedup_hashes) -> list:
-    return [f for f in findings if sig.observation(f) not in dedup_hashes and finding_hash(f) not in dedup_hashes]
+    return [f for f in findings if not {sig.observation(f), sig.legacy_observation(f),
+                                        finding_hash(f)}.intersection(dedup_hashes)]
 
 
 def group_by_platform(findings) -> dict:
@@ -54,9 +64,7 @@ def _parse_synth(text) -> list | None:
     return None
 
 
-def synthesize(platform, new_findings, llm=None) -> list | None:
-    """Return None on a failed request, so the next run retries this group."""
-    llm = llm or _default_llm
+def synthesis_prompt(platform, new_findings):
     listing = [{"index": i, "description": mask_secrets(f["description"])[:200]}
                for i, f in enumerate(new_findings)]
     prompt = (
@@ -67,6 +75,13 @@ def synthesize(platform, new_findings, llm=None) -> list | None:
         + 'Respond only with JSON {"candidates":[{"title":"...","detect":"...","member_indices":[0,1]}]}.\n\n'
         + json.dumps(listing, ensure_ascii=False)
     )
+    return prompt
+
+
+def synthesize(platform, new_findings, llm=None) -> list | None:
+    """Return None on a failed request, so the next run retries this group."""
+    llm = llm or _default_llm
+    prompt = synthesis_prompt(platform, new_findings)
     try:
         candidates = _parse_synth(llm(prompt, 600))
     except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError):
@@ -131,63 +146,86 @@ def append_candidates(candidates_md, cands) -> int:
 
 
 def main(argv=None, llm=None) -> int:
-    ap = argparse.ArgumentParser(prog="review.py patterns refresh",
-        description=tr("Send eligible descriptions to the model and save new candidates.",
-                       "Отправить модели разрешённые описания и сохранить кандидатов."))
-    ap.add_argument("--dry-run", action="store_true", help=tr("Show counts without model calls or writes", "Подсчёт без запросов и записи"))
-    ap.add_argument("--since", type=int, default=90, help=tr("Look back N days (default: 90)", "Период в днях (по умолчанию 90)"))
-    args = ap.parse_args(argv)
-    snapshot = extract.snapshot()
-    findings = [f for f in extract.collect(extract.LOGS_DIR, args.since, for_mining=True)
+    from review import pattern_args
+    args = pattern_args("refresh", argv)
+    snapshot = extract.permission_snapshot()
+    findings = [f for f in extract.collect(extract.state_paths.LOGS_DIR, args.since, for_mining=True)
                 if extract.allowed(f["project"])]
-    dedup = sig.all_hashes(sig.load_signatures(sig.CATALOG_SIG), sig.load_signatures(sig.CANDIDATE_SIG))
+    dedup = sig.all_hashes(sig.load_signatures(sig.state_paths.CATALOG_SIG), sig.load_signatures(sig.state_paths.CANDIDATE_SIG))
     new = find_new(findings, dedup)
-    progress = CANDIDATES_MD.parent / "data/refresh.json"
+    progress = state_paths.CANDIDATES_MD.parent / "data/refresh.json"
     completed = store.load(progress, {})
-    groups = group_by_platform(findings)
+    groups = group_by_platform(new)
     fingerprints = {platform: hashlib.sha256(json.dumps(sorted(
         (sig.observation(f), f["model"]) for f in rows)).encode()).hexdigest()
                     for platform, rows in groups.items()}
     summary = f"findings={len(findings)} new={len(new)} threshold={NEW_THRESHOLD}"
-    if args.dry_run:
-        print(summary)
+    from patterns.requests import preview
+    enabled = len(new) >= NEW_THRESHOLD or any(completed.get(k) == "pending" for k in fingerprints)
+    ready = [(p, rows) for p, rows in sorted(groups.items()) if enabled and len(rows) >= 2
+             and completed.get(p) != fingerprints[p]]
+    selected = ready[:args.max_requests]
+    prompts = [synthesis_prompt(p, rows) for p, rows in selected]
+    if preview(args, prompts, summary, platforms={k: len(v) for k, v in groups.items()},
+               deferred=len(ready) - len(selected)):
         return 0
+    members = state_paths.CANDIDATES_MD.parent / "data/members.json"
+    if members.exists():
+        with store.transaction(state_paths.CANDIDATES_MD.parent, [members]):
+            sources = store.load(members, {})
+            for f in findings:
+                for key in (sig.observation(f), sig.legacy_observation(f), finding_hash(f)):
+                    if key in sources:
+                        rec = sources[key]
+                        rec["models"] = sorted(set(rec.get("models", [])) | {f["model"]})
+                        rec["legacy"] = finding_hash(f)
+            store.save(members, sources)
     _log(summary)
-    if len(new) < NEW_THRESHOLD and not any(completed.get(k) == "pending" for k in fingerprints):
+    if not enabled:
         _log(tr("Too few new findings to synthesize candidates", "Недостаточно новых замечаний для группировки"))
         return 0
     added = 0
     attempted, failed = 0, []
-    for platform, fnd in sorted(group_by_platform(new).items()):
-        if completed.get(platform) == fingerprints[platform]:
-            continue
+    for platform, fnd in selected:
         if len(fnd) >= 2:
             attempted += 1
-            if snapshot != extract.snapshot():
+            if snapshot != extract.permission_snapshot():
                 raise ValueError("Project permissions changed, restart refresh")
             got = synthesize(platform, fnd, llm=llm)
             if got is None:
                 failed.append(platform)
-                with store.transaction(CANDIDATES_MD.parent, [progress]):
+                with store.transaction(state_paths.CANDIDATES_MD.parent, [progress]):
                     saved = store.load(progress, {})
                     if saved.get(platform) != fingerprints[platform]:
                         store.save(progress, {**saved, platform: "pending"})
                 continue
-            members = CANDIDATES_MD.parent / "data/members.json"
-            with store.transaction(CANDIDATES_MD.parent, [CANDIDATES_MD, sig.CANDIDATE_SIG, members, progress]):
+            paths = [state_paths.CANDIDATES_MD, sig.state_paths.CANDIDATE_SIG, members, progress]
+            with store.transaction(state_paths.CANDIDATES_MD.parent, paths):
+                if snapshot != extract.permission_snapshot():
+                    raise ValueError("Project permissions changed, restart refresh")
                 sources = store.load(members, {})
                 for f in fnd:
                     source = sources.setdefault(sig.observation(f), {
-                        "root": f.get("project_root_hash"), "project": f["project"], "file": f["file"]})
+                        "root": f.get("project_root_hash"), "project": f["project"], "file": f["file"],
+                        "legacy": finding_hash(f)})
                     source["models"] = sorted(set(source.get("models", [])) | {f["model"]})
                 store.save(members, sources)
-                csig = sig.load_signatures(sig.CANDIDATE_SIG)
+                csig = sig.load_signatures(sig.state_paths.CANDIDATE_SIG)
+                from patterns.autopromote import parse_candidates
+                active_ids = {sig.candidate_id(c) for c in parse_candidates(
+                    state_paths.CANDIDATES_MD.read_text(encoding="utf-8"))} if state_paths.CANDIDATES_MD.exists() else set()
                 for c in got:
                     key = c["id"] = sig.stable_id(c)
+                    if key in csig and key not in active_ids:
+                        sig.reject(key, csig)
+                    active_ids.add(key)
                     csig[key] = sorted(set(csig.get(key, [])) | set(c["member_hashes"]))
-                added += append_candidates(CANDIDATES_MD, got)
-                sig.save_signatures(sig.CANDIDATE_SIG, csig)
-                store.save(progress, {**store.load(progress, {}), platform: fingerprints[platform]})
+                added += append_candidates(state_paths.CANDIDATES_MD, got)
+                sig.save_signatures(sig.state_paths.CANDIDATE_SIG, csig)
+                remaining = find_new(fnd, sig.all_hashes(csig))
+                complete = hashlib.sha256(json.dumps(sorted(
+                    (sig.observation(f), f["model"]) for f in remaining)).encode()).hexdigest()
+                store.save(progress, {**store.load(progress, {}), platform: complete})
     msg = tr(f"Pattern mining found {len(new)} new findings and added {added} candidates.",
              f"Новых замечаний {len(new)}, добавлено кандидатов {added}.")
     if failed:

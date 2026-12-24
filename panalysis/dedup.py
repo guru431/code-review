@@ -18,7 +18,7 @@ def register_seen(findings: list[dict], seen: dict, project: str, now: float, *,
 
 def save_project_seen(path: Path, seen: dict, project: str, now: float, ttl_days: int) -> None:
     """Merge only entries observed by this process, retaining newer timestamps."""
-    with _state_rmw_lock(path, required=True):
+    with _state_rmw_lock(path):
         current = load_seen(path, strict=True)
         prefix = f"{project}:"
         for key, entry in seen.items():

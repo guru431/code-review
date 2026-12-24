@@ -3,12 +3,22 @@ import hashlib
 import json
 from pathlib import Path
 
+from review_runtime import StatePaths
 from crutils import finding_hash, atomic_write_text
 from review_config import PATTERNS_DIR
 
 DATA_DIR = PATTERNS_DIR / "data"
 CATALOG_SIG = DATA_DIR / "catalog_signatures.json"
 CANDIDATE_SIG = DATA_DIR / "candidate_signatures.json"
+
+
+def runtime_paths(runtime):
+    patterns = runtime.home / "patterns"
+    return dict(DATA_DIR=patterns / "data", CATALOG_SIG=patterns / "data/catalog_signatures.json",
+                CANDIDATE_SIG=patterns / "data/candidate_signatures.json")
+
+
+state_paths = StatePaths(globals(), runtime_paths)
 
 
 def candidate_id(candidate):
@@ -25,7 +35,12 @@ def observation(f):
     key = finding_hash(f)
     if not root:
         return key
-    return hashlib.sha256(f"{root}:{key}:{f.get('line')}".encode()).hexdigest()[:24]
+    return hashlib.sha256(f"{root}:{key}".encode()).hexdigest()[:24]
+
+
+def legacy_observation(f):
+    root = f.get("project_root_hash") or f.get("project")
+    return hashlib.sha256(f"{root}:{finding_hash(f)}:{f.get('line')}".encode()).hexdigest()[:24]
 
 
 def member_hashes(member_ids, findings) -> list[str]:
@@ -52,6 +67,15 @@ def load_signatures(path) -> dict:
 def save_signatures(path, sigs: dict) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(Path(path), json.dumps(sigs, ensure_ascii=False, indent=2))
+
+
+def reject(key, table=None):
+    signatures = load_signatures(state_paths.CANDIDATE_SIG) if table is None else table
+    if key in signatures:
+        archived = "rejected:" + key
+        signatures[archived] = sorted(set(signatures.get(archived, [])) | set(signatures.pop(key)))
+        if table is None:
+            save_signatures(state_paths.CANDIDATE_SIG, signatures)
 
 
 def all_hashes(*sig_dicts) -> set:

@@ -170,7 +170,7 @@ def test_digest_names_artifact_project_on_its_own_line(monkeypatch):
 
 
 def test_review_project_rechecks_done_parts_without_proof(tmp_path, monkeypatch):
-    files = [(f"f{i}.py", "x" * 200_000) for i in range(3)]
+    files = [(f"f{i}.py", "x" * 199_900) for i in range(3)]
     monkeypatch.setattr(cr.crm, "collect_files", lambda p: files)
     monkeypatch.setattr(cr.crm, "effective_system_prompt", lambda p, n, f: "sys")
     monkeypatch.setattr(cr, "SEEN_PATH", tmp_path / "seen.json")
@@ -218,7 +218,7 @@ def test_review_project_propagates_ratelimited(tmp_path, monkeypatch):
 
 
 def test_state_write_failure_is_not_a_project_error(tmp_path, monkeypatch):
-    files = [(f"f{i}.py", "x" * 200_000) for i in range(2)]
+    files = [(f"f{i}.py", "x" * 199_900) for i in range(2)]
     monkeypatch.setattr(cr.crm, "collect_files", lambda p: files)
     monkeypatch.setattr(cr.crm, "effective_system_prompt", lambda p, n, f: "sys")
     monkeypatch.setattr(cr, "SEEN_PATH", tmp_path / "seen.json")
@@ -238,7 +238,7 @@ def test_state_write_failure_is_not_a_project_error(tmp_path, monkeypatch):
 
 
 def test_review_project_marks_parts_progressively(tmp_path, monkeypatch):
-    files = [(f"f{i}.py", "x" * 200_000) for i in range(2)]
+    files = [(f"f{i}.py", "x" * 199_900) for i in range(2)]
     monkeypatch.setattr(cr.crm, "collect_files", lambda p: files)
     monkeypatch.setattr(cr.crm, "effective_system_prompt", lambda p, n, f: "sys")
     monkeypatch.setattr(cr, "SEEN_PATH", tmp_path / "seen.json")
@@ -288,7 +288,7 @@ def test_review_part_passes_finish_reason_and_partial(monkeypatch):
 
 
 def test_unanswered_part_is_not_done_but_rest_of_project_proceeds(tmp_path, monkeypatch):
-    files = [(f"f{i}.py", "x" * 200_000) for i in range(2)]
+    files = [(f"f{i}.py", "x" * 199_900) for i in range(2)]
     monkeypatch.setattr(cr.crm, "collect_files", lambda p: files)
     monkeypatch.setattr(cr.crm, "effective_system_prompt", lambda p, n, f: "sys")
     monkeypatch.setattr(cr, "SEEN_PATH", tmp_path / "seen.json")

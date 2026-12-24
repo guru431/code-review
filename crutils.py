@@ -18,6 +18,7 @@ _TMP_SEQ = itertools.count()
 _REPLACE_ATTEMPTS = 5
 _REPLACE_PAUSE_S = 0.3
 
+from review_runtime import StatePaths, current
 from review_inputs import strict_json
 from review_config import (LOCK_ENV, REGISTRY, STATE_DIR, _state_rmw_lock,
                            findings_header, ideas_header)
@@ -25,8 +26,21 @@ from review_config import (LOCK_ENV, REGISTRY, STATE_DIR, _state_rmw_lock,
 FINDINGS_LOCK = STATE_DIR / "state" / ".findings.lock"
 
 
+def runtime_paths(runtime):
+    return dict(REGISTRY=runtime.registry, FINDINGS_LOCK=runtime.home / "state/.findings.lock")
+
+
+state_paths = StatePaths(globals(), runtime_paths)
+
+
 class FindingsLockTimeout(TimeoutError):
     """A findings update must be retried without acknowledging its input."""
+
+
+def validate_journal_root(root):
+    if (root.is_symlink() or getattr(root, "is_junction", lambda: False)()
+            or root.absolute() != root.resolve()):
+        raise ValueError("Refusing to write through a linked project directory")
 
 
 def _under_findings_lock(fn):
@@ -34,17 +48,26 @@ def _under_findings_lock(fn):
     def wrapper(*args, **kwargs):
         target = Path(args[0] if args else kwargs.get("project_dir", kwargs.get("path")))
         root = target if target.is_dir() else target.parent
-        for name in ("FINDINGS.md", "FINDINGS-archive.md", "IDEAS.md"):
+        validate_journal_root(root)
+        for name in ("FINDINGS.md", "FINDINGS-archive.md", "IDEAS.md", "IDEAS-archive.md"):
             if (root / name).is_symlink():
                 raise ValueError(f"refusing to update linked {name}")
-        lock = Path(os.environ.get(LOCK_ENV) or FINDINGS_LOCK)
+        lock = Path(os.environ.get(LOCK_ENV) or state_paths.FINDINGS_LOCK)
         # _state_rmw_lock берёт `<path>.lock` — отдаём ему путь без суффикса.
         with contextlib.ExitStack() as stack:
             try:
-                shared = Path(tempfile.gettempdir()) / "code-review-locks" / project_root_hash(root)
-                stack.enter_context(_state_rmw_lock(shared, wait=10.0, required=True))
-                if os.getenv(LOCK_ENV):
-                    stack.enter_context(_state_rmw_lock(lock.with_suffix(""), wait=10.0, required=True))
+                shared = Path(tempfile.gettempdir()) / "code-review-locks"
+                if os.name != "nt":
+                    shared = shared.with_name(f"code-review-locks-{os.getuid()}")
+                    shared.mkdir(mode=0o700, exist_ok=True)
+                    info = shared.lstat()
+                    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                        raise ValueError("Unsafe temporary lock directory")
+                if shared.is_symlink() or getattr(shared, "is_junction", lambda: False)():
+                    raise ValueError("Unsafe temporary lock directory")
+                stack.enter_context(_state_rmw_lock(shared / project_root_hash(root), wait=10.0))
+                stack.enter_context(_state_rmw_lock(lock.with_suffix(""), wait=10.0))
+                validate_journal_root(root)
             except TimeoutError as exc:
                 raise FindingsLockTimeout(str(exc)) from exc
             return fn(*args, **kwargs)
@@ -74,15 +97,18 @@ _SECRET_PATTERNS = [
     (re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-)[\w-]{15,}"), "[REDACTED-TOKEN]"),
     (re.compile(r"\beyJ[\w-]{5,}\.[\w-]+\.[\w-]+"), "[REDACTED-TOKEN]"),
     (re.compile(r"(?i)\bBearer\s+[\w./+=-]{8,}"), "Bearer [REDACTED]"),
-    (re.compile(r"(?i)(\b\w+://[^/\s:@]+:)[^/\s@]+@"), r"\1[REDACTED]@"),
-    (re.compile(r"-----BEGIN[^-]*PRIVATE KEY-----.*?-----END[^-]*PRIVATE KEY-----", re.DOTALL),
+    (re.compile(r"(?i)(\bauthorization[ \t]*:[ \t]*Basic)[ \t]+[A-Za-z0-9+/=_-]+"), r"\1 [REDACTED]"),
+    (re.compile(r"(?i)(\b[\w+.-]+://[^/\s:@]*:)[^/\s]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"-----BEGIN[^-\n]*PRIVATE KEY(?: BLOCK)?-----.*?-----END[^-\n]*PRIVATE KEY(?: BLOCK)?-----", re.S),
      lambda m: "[REDACTED-PRIVATE-KEY]" + "\n" * m[0].count("\n")),
+    (re.compile(r"<(password|secret|token|key)\b[^>]*>.*?</\1\s*>", re.I | re.S),
+     lambda m: f"<{m[1]}>[REDACTED]</{m[1]}>" + "\n" * m[0].count("\n")),
     (re.compile(r"\d{8,10}:[A-Za-z0-9_-]{35}"), "[REDACTED-TOKEN]"),       # telegram bot token
     (re.compile(r"GOCSPX-[A-Za-z0-9_\-]{20,}"), "GOCSPX-***REDACTED***"),  # google client secret
     (re.compile(r"1//[A-Za-z0-9_\-]{20,}"), "1//***REDACTED***"),          # google refresh token
     (re.compile(r"sk-[A-Za-z0-9_\-]{20,}"), "sk-***REDACTED***"),
-    (re.compile(r"AKIA[A-Z0-9]{16}"), "AKIA***REDACTED***"),
-    (re.compile(r"xoxb-[A-Za-z0-9\-]{20,}"), "xoxb-***REDACTED***"),
+    (re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}"), "AKIA***REDACTED***"),
+    (re.compile(r"(?:xox[pbaros]|xapp)-[\w-]{10,}"), "xoxb-***REDACTED***"),
     (re.compile(r"\b[A-Za-z0-9+/]{43}="), "[REDACTED-KEY]"),               # bare base64 (32-byte key)
     # generic key/token/password/secret = value (имя ключа сохраняем).
     # Кавычка ПЕРЕД разделителем не менее важна, чем после: значение цитируют
@@ -92,20 +118,49 @@ _SECRET_PATTERNS = [
     # уезжали в лог, FINDINGS.md и Telegram с живым значением.
 ]
 
-_FIELD = r"(?:(?:[\w-]*[_-]|api|access|auth|private|session|refresh|client|db)?(?:key|token|secret|password|passwd|pwd|credential))"
+_FIELD = (r"(?:(?:[\w-]*[_-]|api|access|auth|private|session|refresh|client|db|account|"
+          r"[\w-]+(?=(?-i:[A-Z])))?(?:key|token|secret|password|passwd|pwd|credentials?|"
+          r"auth|authorization|cookie)(?:[_-][\w-]+)?)")
 _SENSITIVE = re.compile(_FIELD, re.I)
 _ASSIGNMENT = re.compile(
-    r"(?i)(\b" + _FIELD + r"""['"]?\s*[:=]\s*)"""
-    r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s'",;(){}[\]]{8,})""")
+    r"(?i)(\b" + _FIELD + r"""(?:\\?['"])?\s*[:=]\s*)"""
+    r"""(?:([rbfu]{0,2})(["]{3}|[']{3}|\\["']|["'])([\s\S]*?)(?<!\\)\3"""
+    r"""|([^\s"',;{}]+))""")
 
 
 def _redact(match):
-    value = match[2]
-    if value[0] in "'\"":
-        return match[1] + value[0] + "[REDACTED]" + value[-1]
-    if match.string[match.end():].lstrip(" \t").startswith(("(", "[")):
+    if match[3]:
+        quote = match[3]
+        return (match[1] + match[2] + quote + "[REDACTED]" + "\n" * match[4].count("\n") + quote)
+    value = match[5]
+    if value.startswith("[REDACTED") or re.match(r"^(?:os\.environ(?:\.get)?|os\.getenv|getenv)[(\[]", value):
+        return match[0]
+    if value in ("Basic", "Bearer") and match.string[match.end():].lstrip().startswith("[REDACTED"):
         return match[0]
     return match[1] + "[REDACTED]"
+
+
+def redaction_rules(home):
+    path = home / "redact-patterns.txt"
+    if path.is_symlink() or path.resolve().parent != home.resolve():
+        raise ValueError("Invalid redaction file path")
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return ()
+    rules = []
+    for i, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        try:
+            expr = line[6:] if line.startswith("regex:") else re.escape(line.removeprefix("literal:"))
+            pattern = re.compile(expr)
+            if pattern.search(""):
+                raise ValueError
+        except (ValueError, re.error, OverflowError) as exc:
+            raise ValueError(f"Invalid redaction rule at line {i}") from exc
+        rules.append((pattern, "[REDACTED]"))
+    return tuple(rules)
 
 
 def safe_response(content):
@@ -129,9 +184,21 @@ def mask_secrets(text: str) -> str:
     """
     if not text:
         return text
-    for pat, repl in _SECRET_PATTERNS:
-        text = pat.sub(repl, text)
-    return _ASSIGNMENT.sub(_redact, text)
+    return redact(text)[0]
+
+
+def redact(text):
+    """Report changed spans without retaining any matched values."""
+    count = 0
+    for pattern, replacement in (*_SECRET_PATTERNS, (_ASSIGNMENT, _redact),
+                                 *getattr(current(), "redaction_rules", ())):
+        def replace(m):
+            nonlocal count
+            masked = replacement(m) if callable(replacement) else m.expand(replacement)
+            count += int(masked != m[0])
+            return masked
+        text = pattern.sub(replace, text)
+    return text, count
 
 
 def mask_structure(obj):
@@ -162,9 +229,7 @@ def finding_hash(f: dict) -> str:
     # 160, а не 80: у русских описаний общее начало длинное («в функции X при
     # обработке…»), и срез в 80 символов выкидывал ровно различающий хвост —
     # вторая находка молча терялась навсегда (seen + existing_finding_hashes).
-    desc = re.sub(r"\s+", " ", (f.get("description", "") or "").lower())
-    if f.get("dimension") != "feature":
-        desc = desc[:160]
+    desc = re.sub(r"\s+", " ", (f.get("description", "") or "").lower()).strip()
     # Нормализуем ТОЛЬКО line-number-подобные токены (file.py:253, "line 253",
     # "строка 253", "L253") — их модели смещают. Значимые числа (пороги/
     # таймауты/размеры) сохраняем: глобальный re.sub(r"\d+","#") схлопывал
@@ -175,6 +240,8 @@ def finding_hash(f: dict) -> str:
     desc = re.sub(r"(?i)([\w./\\-]+\.\w+:)\d+", r"\1#", desc)
     desc = re.sub(r"(?i)(\bline\s+|\bстро[а-я]*\s+|\bl)\d+", r"\1#", desc)
     raw_kind = (f.get("category") or f.get("dimension") or "").lower()
+    if raw_kind != "feature":
+        desc = desc[:160]
     kind = _KIND_BUCKET.get(raw_kind, raw_kind)
     payload = f"{f.get('file', '')}|{kind}|{desc}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -189,12 +256,23 @@ def greedy_partition(files: list, max_chars: int) -> list[list]:
     """
     if not files:
         return []
-    from source_chunks import split_sources
-    sorted_files = sorted(split_sources(files, max_chars), key=lambda f: len(f[1]), reverse=True)
+    from source_chunks import source_path, split_sources
+
+    def overhead(path, sliced):
+        framing = len(path) + 52 + (120 if sliced else 0)
+        # A tiny explicit source cap can be shorter than a single heading.
+        return framing if framing < max_chars // 2 else 0
+
+    pieces = []
+    for path, body in files:
+        sliced = len(body) + overhead(path, False) > max_chars
+        pieces.extend(split_sources([(path, body)], max_chars - overhead(path, sliced)))
+    sorted_files = sorted(pieces, key=lambda f: len(f[1]), reverse=True)
     bins: list[list] = []  # каждый bin: list of (rel, content)
     bin_sizes: list[int] = []
     for f in sorted_files:
-        sz = len(f[1])
+        path = source_path(f[0])
+        sz = len(f[1]) + overhead(path, path != f[0])
         # Найти bin куда влезает; иначе — новый
         target = -1
         best_size = -1
@@ -219,7 +297,7 @@ def project_root_hash(path: Path) -> str:
 def registry_path(path_s: str) -> Path:
     """Resolve relative paths next to the registry, independent of the caller's cwd."""
     path = Path(path_s.replace("\\", "/"))
-    return (path if path.is_absolute() else REGISTRY.parent / path).resolve()
+    return (path if path.is_absolute() else state_paths.REGISTRY.parent / path).resolve()
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -232,6 +310,10 @@ def atomic_write_text(path: Path, text: str) -> None:
     """
     if path.is_symlink():
         raise ValueError(f"refusing to replace linked {path.name}")
+    if path.name in {"FINDINGS.md", "FINDINGS-archive.md", "IDEAS.md"} and path.exists():
+        with path.open("rb") as stream:
+            if stream.readline().endswith(b"\r\n"):
+                text = text.replace("\r\n", "\n").replace("\n", "\r\n")
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{next(_TMP_SEQ)}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8", newline="\n")
@@ -357,6 +439,14 @@ def upsert_finding(path: Path, project: str, title: str, priority: str,
     Раньше эта вставка была скопирована в шесть скриптов, и каждая копия чинилась
     отдельно: дедуп по заголовкам дошёл до двух из них, code-fence — ни до одной.
     """
+    def clean(value):
+        return " ".join(mask_secrets(value).splitlines()).strip().replace("<!--", "&lt;!--")
+    project, title, priority, context, what, proposal = map(
+        clean, (project, title, priority, context, what, proposal))
+    if addendum:
+        addendum = clean(addendum)
+        if addendum.startswith(("## ", "```", "~~~", "**Status:", "**Статус:")):
+            addendum = "> " + addendum
     if path.exists():
         text = read_for_rewrite(path)
         if text is None:
@@ -455,7 +545,7 @@ def _markdown_lines(text):
         if fence:
             if match and match[1].startswith(fence) and not match[2].strip():
                 fence = None
-        elif match:
+        elif match and not (match[1].startswith("`") and "`" in match[2]):
             fence = match[1]
         else:
             yield offset, line
@@ -464,21 +554,32 @@ def _markdown_lines(text):
 
 def _section_offsets(text: str) -> list[int]:
     """Protect whole generated blocks, including the preamble before their heading."""
-    offsets, markers = [], []
+    headings, stack, protected = [], [], []
     for pos, line in _markdown_lines(text):
-        marker = _BLOCK_MARKER_RE.match(line)
-        if marker:
+        if line.startswith("## "):
+            headings.append(pos)
+        if not line.lstrip().startswith("<!--"):
+            continue
+        for marker in _BLOCK_MARKER_RE.finditer(line):
             name, kind = marker.groups()
             if kind == "begin":
-                if not markers and offsets:
-                    offsets.append(pos)
-                markers.append((name, pos))
-            elif markers and markers[-1][0] == name:
-                markers.pop()
-        elif line.startswith("## "):
-            start = markers[0][1] if markers else pos
-            if not offsets or offsets[-1] != start:
-                offsets.append(start)
+                stack.append((name, pos, len(headings)))
+            elif stack and stack[-1][0] == name:
+                _, start, first = stack.pop()
+                if first < len(headings):
+                    protected.append((first, len(headings), start))
+    # An unclosed marker in the header may own the first heading only.
+    if stack and headings and stack[0][1] < headings[0]:
+        headings[0] = stack[0][1]
+    offsets = []
+    cursor = 0
+    for first, last, start in sorted(protected, key=lambda span: (span[0], span[2])):
+        if first < cursor:
+            continue
+        offsets.extend(headings[cursor:first])
+        offsets.append(start)
+        cursor = last
+    offsets.extend(headings[cursor:])
     return offsets
 
 
@@ -496,7 +597,7 @@ def split_findings_blocks(text: str) -> tuple[str, list[str]]:
     return text[:offsets[0]], [text[a:b] for a, b in zip(offsets, bounds[1:])]
 
 
-_FILE_REF_RE = re.compile(r"(?:файл|file)\s+(.+?):", re.IGNORECASE)
+_FILE_REF_RE = re.compile(r"(?:файл|file)\s+`?((?:[A-Za-z]:)?[^`\n]+?)`?:", re.IGNORECASE)
 # Имена полей — английские по канону (`~/.claude/CLAUDE.md` § Findings), но в
 # уже написанных файлах всех проектов лежат русские: генераторы писали их до
 # 2026-09-06. Читаем ОБА и будем читать всегда — иначе в день переключения
@@ -525,7 +626,7 @@ def existing_finding_hashes(findings_md: Path, *, include_closed=False) -> set[s
     _, blocks = split_findings_blocks(txt)
     hashes: set[str] = set()
     for b in blocks:
-        if not include_closed and _closed_disposition(b):
+        if not include_closed and _closed_disposition(b) == "delete":
             continue
         if key := re.search(r"(?m)^<!-- finding:([a-f0-9]{16}) -->$", b):
             hashes.add(key[1])

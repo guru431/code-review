@@ -136,7 +136,8 @@ def fake(req, timeout):
         result=dict(findings=[dict(row,category="bug",evidence="x = 1")])
     data=dict(choices=[dict(message=dict(content=json.dumps(result)),finish_reason="stop")])
     return io.BytesIO(json.dumps(data).encode())
-urllib.request.urlopen=fake
+import review_transport
+review_transport.urlopen=fake
 runpy.run_path(sys.argv[0],run_name="__main__")
 """
 

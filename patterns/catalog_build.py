@@ -1,5 +1,4 @@
 """Compile the local catalog into JSON and a bounded review checklist."""
-import argparse
 import json
 import re
 import sys
@@ -8,7 +7,9 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from crutils import atomic_write_text
+from review_runtime import StatePaths
+from crutils import atomic_write_text, _markdown_lines
+from patterns.evidence import audit
 from patterns import store, signatures
 from review_config import INTEGRATED, PATTERNS_DIR, SKILL_CATALOG
 from review_inputs import tr
@@ -21,9 +22,55 @@ _FREQ = re.compile(r"findings=(\d+)\s+projects=(\d+)\s+models=(\d+|\?)(?:\s+fixe
 _SEV_W = {"P1": 3, "P2": 2, "P3": 1}
 
 
+def runtime_paths(runtime):
+    patterns = runtime.home / "patterns"
+    return dict(PATTERNS_DIR=patterns)
+
+
+state_paths = StatePaths(globals(), runtime_paths)
+
+
+def headings(md):
+    return [(pos, line.rstrip("\r\n")) for pos, line in _markdown_lines(md)
+            if re.match(r"^#{1,3}\s", line)]
+
+
+def rule_blocks(md):
+    boundaries = headings(md) + [(len(md), "")]
+    for (pos, heading), (end, _) in zip(boundaries, boundaries[1:]):
+        if match := _HEADER.fullmatch(heading):
+            yield pos, end, match
+
+
+def replace_fields(md, ident, fields):
+    for start, end, heading in rule_blocks(md):
+        if heading[1] != ident:
+            continue
+        block = md[start:end]
+        changes = []
+        pending = dict(fields)
+        for offset, line in _markdown_lines(block):
+            match = _FIELD_START.match(line)
+            if match and match[1] in pending:
+                key = match[1]
+                changes.append((offset, offset + len(line), f"**{key}:** {pending.pop(key)}\n"))
+        for a, b, text in reversed(changes):
+            block = block[:a] + text + block[b:]
+        if pending:
+            block = block.rstrip() + "\n" + "".join(f"**{k}:** {v}\n" for k, v in pending.items()) + "\n"
+        return md[:start] + block + md[end:]
+    raise ValueError("Unknown rule")
+
+
+def included(checklist, ident):
+    return any(line.startswith(f"- [{ident} · ") for line in checklist.splitlines())
+
+
 def _parse_fields(body: str) -> dict:
     fields, cur = {}, None
-    for line in body.splitlines():
+    for _, line in _markdown_lines(body):
+        if line.startswith(("# ", "## ", "### ")):
+            break
         m = _FIELD_START.match(line)
         if m:
             cur = m.group(1).lower()
@@ -36,10 +83,9 @@ def _parse_fields(body: str) -> dict:
 
 
 def parse_catalog(md: str) -> list[dict]:
-    heads = list(_HEADER.finditer(md))
     pats = []
-    for i, h in enumerate(heads):
-        body = md[h.end():heads[i + 1].start()] if i + 1 < len(heads) else md[h.end():]
+    for pos, end, h in rule_blocks(md):
+        body = md[pos + h.end():end]
         f = _parse_fields(body)
         fm = _FREQ.search(f.get("freq", ""))
         freq = {"findings": 0, "projects": 0, "models": 0, "fixed": False}
@@ -56,7 +102,7 @@ def parse_catalog(md: str) -> list[dict]:
             "directories": int(f.get("directories", "0")) if f.get("directories", "0").isdigit() else 0,
             "symptom": f.get("symptom", ""), "detect": f.get("detect", ""),
             "avoid": f.get("avoid", ""),
-            "status": (f.get("status") or default_status).split()[0].lower(),
+            "status": f.get("status", default_status).strip().lower(),
             "counterexample": f.get("counterexample", ""),
             "examples": [e.strip() for e in f.get("example", "").split(",") if e.strip()],
             "links": [x.strip() for x in f.get("links", "").split(",") if x.strip()],
@@ -67,7 +113,8 @@ def parse_catalog(md: str) -> list[dict]:
 def gate_violations(md):
     pats = parse_catalog(md)
     errors, ids = [], set()
-    for line in md.splitlines():
+    for _, raw in _markdown_lines(md):
+        line = raw.rstrip("\r\n")
         if (line.startswith("### ") or re.match(r"^#+\s+AP-", line)) and not _HEADER.fullmatch(line):
             errors.append(f"Invalid heading: {line[:80]}")
     for p in pats:
@@ -124,7 +171,7 @@ def to_known_antipatterns(patterns: list[dict], budget: int = 12000) -> str:
 
 def to_portable(patterns: list[dict]) -> list[dict]:
     """Omit source paths from the optional local export."""
-    return [{k: v for k, v in p.items() if k != "examples"} for p in patterns]
+    return [{k: v for k, v in p.items() if k not in ("examples", "links")} for p in patterns]
 
 
 def export_skill_catalog(patterns: list[dict], dest: Path | None = None) -> bool:
@@ -164,14 +211,17 @@ def build(catalog_md: Path, out_dir: Path) -> None:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     inactive = set(store.load(out_dir / "inactive.json", []))
+    table = signatures.load_signatures(out_dir / "data/catalog_signatures.json")
+    for warning in audit(pats, store.load(out_dir / "data/evidence.json", {}), table, inactive):
+        print(warning, file=sys.stderr)
     for p in pats:
         if p["id"] in inactive:
             p["status"] = "inactive"
-    orphans = set(signatures.load_signatures(out_dir / "data/catalog_signatures.json")) - {p["id"] for p in pats}
+    orphans = set(table) - {p["id"] for p in pats}
     if orphans:
         print(f"Reserved IDs without rules: {sorted(orphans)}. Inspect signatures before removal.", file=sys.stderr)
     checklist = to_known_antipatterns(pats)
-    omitted = sum(p["status"] == "verified" and f"[{p['id']} ·" not in checklist for p in pats)
+    omitted = sum(p["status"] == "verified" and not included(checklist, p["id"]) for p in pats)
     if omitted:
         print(f"Rules over prompt budget: {omitted}", file=sys.stderr)
     atomic_write_text(out_dir / "catalog.json", json.dumps({"patterns": pats}, ensure_ascii=False, indent=2))
@@ -181,12 +231,12 @@ def build(catalog_md: Path, out_dir: Path) -> None:
 
 
 def main(argv=None) -> int:
-    argparse.ArgumentParser(prog="review.py patterns build",
-        description=tr(__doc__, "Проверить правила и записать локальный список без обращения к модели.")).parse_args(argv)
-    catalog = PATTERNS_DIR / "CATALOG.md"
-    with store.transaction(PATTERNS_DIR, [PATTERNS_DIR / "catalog.json", PATTERNS_DIR / "known-antipatterns.md"]):
+    from review import pattern_args
+    args = pattern_args("build", argv)
+    catalog = state_paths.PATTERNS_DIR / "CATALOG.md"
+    with store.transaction(state_paths.PATTERNS_DIR, [state_paths.PATTERNS_DIR / "catalog.json", state_paths.PATTERNS_DIR / "known-antipatterns.md"]):
         initialize_catalog(catalog)
-        build(catalog, PATTERNS_DIR)
+        build(catalog, state_paths.PATTERNS_DIR)
     return 0
 
 

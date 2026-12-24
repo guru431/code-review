@@ -40,7 +40,7 @@ def test_collect_includes_macos_launchers_and_named_dockerfiles(tmp_path, monkey
         "sample/tools/project_chat_pdf.Dockerfile": "FROM scratch\n",
     }
     tracked = [_touch(tmp_path / path, content) for path, content in files.items()]
-    monkeypatch.setattr(crm, "_git_tracked_paths", lambda target: tracked)
+    monkeypatch.setattr(crm, "_git_tracked_paths", lambda target, result=None: tracked)
 
     assert dict(crm.collect_files(tmp_path / "sample")) == {p.split("/", 1)[1]: t for p, t in files.items()}
 
@@ -312,7 +312,7 @@ class _Resp:
     def __exit__(self, *a):
         return False
 
-    def read(self):
+    def read(self, size=-1):
         return self._raw
 
 
@@ -326,7 +326,7 @@ def test_gateway_payload_is_masked_and_uses_callers_key(monkeypatch):
         sent["body"] = req.data.decode("utf-8")
         return _Resp({"choices": [{"message": {"content": "[]"}}]})
 
-    monkeypatch.setattr(crm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(crm.transport, "urlopen", fake_urlopen)
     monkeypatch.setattr(crm, "load_key", lambda name: keys.append(name) or "k")
 
     crm.call_gateway({"role": "review"}, "sys " + token, f"BOT={token}\n{wg}\n",
@@ -347,7 +347,7 @@ def test_gateway_payload_has_no_chat_template_tags(monkeypatch):
         sent["body"] = json.loads(req.data.decode("utf-8"))
         return _Resp({"choices": [{"message": {"content": "[]"}}]})
 
-    monkeypatch.setattr(crm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(crm.transport, "urlopen", fake_urlopen)
     monkeypatch.setattr(crm, "load_key", lambda name: "k")
 
     code = ('n = text.count("<tool_call>")\npattern = r"<tool_call>(.*?)</tool_call>"\n'

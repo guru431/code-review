@@ -64,9 +64,10 @@ def project_manifest(entry: dict) -> dict:
         end = 0
         for start, stop, _ in sorted(chunks, key=lambda item: item[0]):
             if start > end or stop <= start or stop > total:
+                end = -1
                 break
             end = max(end, stop)
-        if end == total:
+        if total > 0 and end == total:
             refs = [ref for _, _, ref in chunks]
             files[path] = {"sha256": sha, **refs[-1], "fragments": refs}
     return {

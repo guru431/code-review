@@ -34,8 +34,8 @@ def split_sources(files: list[tuple[str, str]], limit: int) -> list[tuple[str, s
         else:
             path, offset, total, line = rel, 0, len(content), 1
             sha = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:12]
-            from crutils import mask_secrets
-            content = mask_secrets(content)
+            import review_config as config
+            content = config.mask_outbound(content)
             total = len(content)
         start = 0
         while start < len(content):

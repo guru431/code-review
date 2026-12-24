@@ -18,7 +18,7 @@ class _FakeResp:
     def __exit__(self, *a):
         return False
 
-    def read(self):
+    def read(self, size=-1):
         return self._raw
 
 
@@ -27,7 +27,7 @@ def _http_error(code, headers=None):
 
 
 def _patch(monkeypatch, urlopen):
-    monkeypatch.setattr(crm.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(crm.transport, "urlopen", urlopen)
     monkeypatch.setattr(crm.time, "sleep", lambda s: None)
     monkeypatch.setattr(crm, "load_key", lambda name: "test-key")
     monkeypatch.setattr(crm, "_log_ratelimit", lambda code, headers: None)
@@ -150,7 +150,7 @@ def test_ratelimit_headers_logged(monkeypatch, tmp_path):
     def urlopen(req, timeout=None):
         raise _http_error(429, {"Retry-After": "60"})
 
-    monkeypatch.setattr(crm.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(crm.transport, "urlopen", urlopen)
     monkeypatch.setattr(crm.time, "sleep", lambda s: None)
     monkeypatch.setattr(crm, "load_key", lambda name: "test-key")
     monkeypatch.setattr(crm, "_log_ratelimit", lambda code, headers: logged.append((code, headers)))

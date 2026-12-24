@@ -12,7 +12,7 @@ from crutils import existing_finding_hashes, finding_hash  # noqa: E402
 RU_FIELDS = ("**Контекст:**", "**Что:**", "**Предложение:**", "**Статус:**", "**Боль:**")
 
 GENERATORS = [
-    CR / "code-review-cron.py",
+    CR / "review_batch.py",
     CR / "panalysis" / "routing.py",
 ]
 

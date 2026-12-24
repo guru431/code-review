@@ -34,7 +34,7 @@ def test_key_only_on_original_request_and_files_are_redacted(monkeypatch):
         captured.append(req)
         raise OSError("offline")
 
-    monkeypatch.setattr(crm.urllib.request, "urlopen", fake_api)
+    monkeypatch.setattr(crm.transport, "urlopen", fake_api)
     with pytest.raises(OSError, match="offline"):
         crm.call_gateway(config.MODELS["default"], "system", "password = " + example)
     req, = captured

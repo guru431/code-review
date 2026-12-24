@@ -61,7 +61,7 @@ def test_fully_reviewed_run_is_complete():
 
 
 def test_review_project_records_reviewed_files(tmp_path, monkeypatch):
-    files = [("f0.py", "a" * 200_000), ("f1.py", "b" * 200_000)]
+    files = [("f0.py", "a" * 199_900), ("f1.py", "b" * 199_900)]
     monkeypatch.setattr(cr.crm, "collect_files", lambda p: files)
     monkeypatch.setattr(cr.crm, "effective_system_prompt", lambda p, n, f: "sys")
     monkeypatch.setattr(cr, "SEEN_PATH", tmp_path / "seen.json")
@@ -77,7 +77,7 @@ def test_review_project_records_reviewed_files(tmp_path, monkeypatch):
     m = cm.project_manifest(state["projects"]["proj"])
     assert m["parts"] == {"reviewed": 2, "total": 2}
     assert set(m["files"]) == {"f0.py", "f1.py"}
-    assert m["files"]["f0.py"]["sha256"] == cm.file_digest("a" * 200_000)
+    assert m["files"]["f0.py"]["sha256"] == cm.file_digest("a" * 199_900)
 
 
 def test_finalize_report_carries_coverage_manifest(tmp_path, monkeypatch):

@@ -51,7 +51,7 @@ def test_skill_catalog_export(tmp_path):
     out = json.loads(dest.read_text(encoding="utf-8"))
     assert [p["id"] for p in out["patterns"]] == ["AP-001", "AP-002"]
     assert all("examples" not in p for p in out["patterns"])
-    assert out["patterns"][0]["detect"] and out["patterns"][0]["links"] == ["GUIDE.md"]
+    assert out["patterns"][0]["detect"] and "links" not in out["patterns"][0]
     assert pats[0]["examples"] == ["sample/load_table.py:359"]
 
 

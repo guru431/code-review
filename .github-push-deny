@@ -1,4 +1,6 @@
 # Runtime files, review evidence and local configuration stay out of releases.
+(^|/)(\.sanitize-patterns[^/]*|redact-patterns\.txt|.*\.p12|runs/manual/decisions\.json.*|runs/reparsed/.*\.json|patterns/\.catalog\.lock)$
+(^|/)locks/
 (^|/)(\.code-review|\.tmp|\.claude|\.codex|logs|state|_oneoff|_3review|secrets|credentials)(/|$)
 (^|/)(\.env(\..*)?|projects\.json|project-registry\.json|.*\.(pem|key|pfx|log|jsonl))$
 (^|/)patterns/(data/|CATALOG\.md$|CANDIDATES.*\.md$|catalog\.json$|known-antipatterns\.md$|inactive\.json$|\.pending\.json$)

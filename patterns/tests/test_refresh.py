@@ -44,6 +44,7 @@ def _patch_main(monkeypatch, tmp_path, tg_rc=0):
     findings = [_f(p, f"bug number {i}") for i, p in enumerate("abcdef")]
     monkeypatch.setattr(refresh.extract, "collect", lambda logs_dir, since, **kwargs: findings)
     monkeypatch.setattr(refresh.extract, "allowed", lambda project: True)
+    monkeypatch.setattr(refresh.sig, "CANDIDATE_SIG", tmp_path / "candidate.json")
     monkeypatch.setattr(refresh.sig, "load_signatures", lambda path: {})
     monkeypatch.setattr(refresh.sig, "save_signatures", lambda path, d: None)
     monkeypatch.setattr(refresh, "CANDIDATES_MD", tmp_path / "CANDIDATES.md")
