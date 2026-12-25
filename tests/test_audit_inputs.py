@@ -16,9 +16,10 @@ crm = importlib.import_module("code-review-multi")
 def test_sensitive_values_and_preserved_source_lines():
     marker = "demo" * 4
     label = "PGP PRIVATE KEY BLOCK"
+    redis_password = "x"
     cases = ['jwtSecret = br"""one\n%s"""', "smtpPassword = f'%s'", "AccountKey=%s",
              "credentials=%s", "api_key_prod=%s", "secret-data=%s", "PASSWORD=%s(ab",
-             "DB_PASSWORD=foo[%s", "https://:%s@host", "redis://user:x@%s@host",
+             "DB_PASSWORD=foo[%s", "https://:%s@host", f"redis://user:{redis_password}@%s@host",
              "Authorization: Basic %s", "<password>%s</password>", '{"auth": "%s"}',
              r'{\"password\":\"%s with spaces\"}', "xoxp-%s-more", "xapp-%s-more",
              f"-----BEGIN {label}-----\n%s\n-----END {label}-----"]

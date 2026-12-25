@@ -1,5 +1,6 @@
 """Public CLI and transport contract using only synthetic data."""
 import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,23 @@ import review_config as config
 
 crm = importlib.import_module("code-review-multi")
 CLI = Path(__file__).resolve().parents[1] / "review.py"
+
+
+@pytest.mark.parametrize("filename, shared, attribute", [
+    ("code-review-cron.py", "review_batch", "rotate_queue"),
+    ("code-review-multi.py", "review_core", "collect_file_names"),
+    ("project-analysis.py", "project_analysis", "load_run_state"),
+])
+def test_legacy_entry_point_exposes_members_to_file_based_loaders(filename, shared, attribute, monkeypatch):
+    name = f"legacy_{shared}"
+    spec = importlib.util.spec_from_file_location(name, CLI.with_name(filename))
+    loaded = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, loaded)
+    spec.loader.exec_module(loaded)
+
+    implementation = importlib.import_module(shared)
+    assert getattr(loaded, attribute) is getattr(implementation, attribute)
+    assert sys.modules[name] is implementation
 
 
 def test_no_implicit_server_or_model(monkeypatch):
