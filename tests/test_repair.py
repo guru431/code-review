@@ -132,6 +132,33 @@ def test_fully_carried_project_preserves_findings_and_coverage(tmp_path, monkeyp
     assert cm.project_manifest(repair["projects"]["demo"])["files"] == baseline["demo"]
 
 
+def test_resume_at_interrupted_part_retains_proof_when_another_part_changed(tmp_path, monkeypatch):
+    files = [(f"{char}.py", char * 140) for char in "abc"]
+    state = _environment(tmp_path, monkeypatch, files)
+    monkeypatch.setattr(cr, "MAX_CHARS", 200)
+    monkeypatch.setattr(cr, "THRESHOLD", 200)
+    monkeypatch.setattr(cr, "review_part", lambda *args: _answer())
+    cr.review_project("demo", tmp_path, {}, state)
+    entry = state["projects"]["demo"]
+    old_proof = entry["coverage"]["parts"]["2"]["raw_file"]
+    entry["coverage"]["parts"].pop("3")
+    entry["done_parts"] = [1, 2]
+    files[0] = ("a.py", "z" * 140)
+    entry.update(sig=cr.runstate.partition_sig(files, 200), resume_from_part=3)
+
+    calls = []
+
+    def answer(label, part, system):
+        calls.append(label)
+        return _answer()
+
+    monkeypatch.setattr(cr, "review_part", answer)
+    cr.review_project("demo", tmp_path, {}, state)
+    assert calls == ["project `demo` part 3/3", "project `demo` part 1/3"]
+    assert entry["done_parts"] == [1, 2, 3]
+    assert entry["coverage"]["parts"]["2"]["raw_file"] == old_proof
+
+
 def test_main_keeps_unanswered_project_in_resume_queue(tmp_path, monkeypatch):
     state = _environment(tmp_path, monkeypatch, [("demo/a.py", "x")])
     state.update(status="paused", paused_until_ts=0)

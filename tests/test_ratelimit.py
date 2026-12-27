@@ -1,5 +1,6 @@
 """429/529 → RateLimited после одного короткого ретрая; 5xx — прежний backoff."""
 import json
+import io
 import urllib.error
 import pytest
 
@@ -77,6 +78,29 @@ def test_529_also_ratelimited(monkeypatch):
         assert False, "ожидался RateLimited"
     except crm.RateLimited as e:
         assert e.code == 529
+
+
+@pytest.mark.parametrize("status, code, expected", [
+    (422, "budget_exceeded", crm.RateLimited),
+    (429, "insufficient_quota", crm.RateLimited),
+    (400, "context_length_exceeded", crm.ContextLimit),
+    (422, "validation_error", urllib.error.HTTPError),
+])
+def test_gateway_classifies_structured_limit_errors(monkeypatch, status, code, expected):
+    calls = []
+
+    def urlopen(req, timeout=None):
+        calls.append(req)
+        body = io.BytesIO(json.dumps({"error": {"type": code, "message": "sensitive details"}}).encode())
+        raise urllib.error.HTTPError("u", status, "err", {}, body)
+
+    _patch(monkeypatch, urlopen)
+    with pytest.raises(expected) as caught:
+        crm.call_gateway({"role": "review"}, "sys", "user")
+    assert len(calls) == 1
+    assert "sensitive details" not in str(caught.value)
+    if expected is crm.RateLimited:
+        assert caught.value.budget
 
 
 def test_retry_after_header_parsed(monkeypatch):

@@ -186,6 +186,8 @@ def review_part(label: str, files: list, system: str, *, user_msg=None) -> dict:
         result, content = call_llm(user_msg, system)
     except (crm.RateLimited, crm.RunDeadlinePassed, crm.RequestLimit):
         raise
+    except crm.ContextLimit as e:
+        return {"error": str(e), "unanswered": True, "finish_reason": "context_length"}
     except (KeyError, IndexError, AttributeError, TypeError):
         return {"error": "UnansweredPart: invalid response envelope", "unanswered": True}
     except Exception as e:
@@ -337,12 +339,15 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
     done_parts = set()
     for i in entry["done_parts"]:
         ref = records.get(str(i), {})
-        if (1 <= i <= n_parts and ref.get("review_input") ==
-                coverage_manifest.part_input(plan_sig, i, n_parts, partitions[i-1])
-                and valid_part(ref, name, root_hash, output)):
-            done_parts.add(i)
-        else:
-            records.pop(str(i), None)
+        if 1 <= i <= n_parts:
+            expected = coverage_manifest.part_input(plan_sig, i, n_parts, partitions[i - 1])
+            recorded = ref.get("review_input") or {}
+            # Another slot may have changed without changing this request's input.
+            if (all(recorded.get(key) == expected[key] for key in ("part", "of", "sha256"))
+                    and valid_part(ref, name, root_hash, output)):
+                done_parts.add(i)
+                continue
+        records.pop(str(i), None)
     entry["done_parts"] = sorted(done_parts)
     if session and session.planning:
         messages = [(crm.effective_system_prompt(path, name, [source_path(r) for r, _ in part]),
@@ -357,7 +362,11 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
     cleanup = not done_parts and output != "artifact" and not getattr(current(), "plan", False)
     unanswered = []
 
-    for part_n, part_files in enumerate(partitions, start=1):
+    ordered_parts = list(enumerate(partitions, start=1))
+    if resume_from := entry.get("resume_from_part"):
+        first = resume_from - 1
+        ordered_parts = ordered_parts[first:] + ordered_parts[:first]
+    for part_n, part_files in ordered_parts:
         if part_n in done_parts or not part_files:
             continue
         review_input = coverage_manifest.part_input(plan_sig, part_n, n_parts, part_files)
@@ -481,9 +490,10 @@ def review_project(name: str, path: Path, seen: dict, state: dict,
             # Keep valid findings, but retry this part and withhold its coverage.
             for key, value in delta.items():
                 entry["stats"][key] = entry["stats"].get(key, 0) + value
-            entry.setdefault("unanswered", {})[str(part_n)] = "partial"
+            reason = "length" if res.get("finish_reason") == "length" else "partial"
+            entry.setdefault("unanswered", {})[str(part_n)] = reason
             entry["retry_max_chars"] = min(entry.get("retry_max_chars", limit), max(2_000, part_chars // 2))
-            unanswered.append(f"p{part_n}=partial")
+            unanswered.append(f"p{part_n}={reason}")
             checkpoint(state)
             continue
         runstate.mark_part_done(state, name, part_n, delta, now=time.time())
@@ -576,15 +586,17 @@ def send_telegram_digest(state: dict, degraded_info: tuple | None, remaining: li
             rows.append(f"  {name}: P1={counts['P1']} P2={counts['P2']} P3={counts['P3']}")
     log_rel = (state_paths.LOG_PATH.relative_to(state_paths.ROOT) if state_paths.LOG_PATH.is_relative_to(state_paths.ROOT) else state_paths.LOG_PATH).as_posix()
     if not any(totals.values()):
-        msg = f"✅ code-review {PROVIDER_TAG} {DATE}: 0 new findings across {counted} projects"
+        msg = f"✅ Code review {PROVIDER_TAG} {DATE}: новых находок нет, проверено проектов: {counted}"
     else:
-        head = f"🔍 code-review {PROVIDER_TAG} {DATE}: P1={totals['P1']} P2={totals['P2']} P3={totals['P3']} new findings"
+        head = f"🔍 Code review {PROVIDER_TAG} {DATE}: новые находки P1={totals['P1']} P2={totals['P2']} P3={totals['P3']}"
         rows_str = "\n".join(rows) if rows else "  (см. лог)"
-        msg = f"{head}\n\n{rows_str}\n\nlog: {log_rel}"
+        msg = f"{head}\n\n{rows_str}\n\nЖурнал: {log_rel}"
     if artifacts:
-        msg += f"\nJournals: {sum(totals.values())-artifacts}, artifacts: {artifacts}"
+        msg += f"\nВ журналах проектов: {sum(totals.values())-artifacts}, в отдельных отчётах: {artifacts}"
     if errors:
-        msg += f"\n{len(errors)} failed"
+        msg += f"\nПроектов с ошибками: {len(errors)}"
+    if state.get("status") in {"capped", "abandoned"}:
+        msg += f"\nПричина остановки: {state.get('stop_reason') or 'истекло время, отведённое на прогон'}"
     if artifact_rows:
         try:
             raw_rel = state_paths.RAW_DIR.relative_to(state_paths.ROOT).as_posix()
@@ -594,7 +606,7 @@ def send_telegram_digest(state: dict, degraded_info: tuple | None, remaining: li
     msg += f"\n\nокон: {state.get('windows', 1)}"
     cov = coverage_manifest.run_manifest(state, DATE, PROVIDER, state.get("status"), remaining)
     if not cov["complete"]:
-        msg = "Incomplete coverage\n" + msg
+        msg = "Ревью завершено частично\n" + msg
     msg += (f"\nпокрытие: {cov['parts']['reviewed']}/{cov['parts']['total']} частей, "
             f"{cov['files_reviewed']} файлов"
             + ("" if cov["complete"] else " — прогон НЕполный"))
@@ -608,8 +620,8 @@ def send_telegram_digest(state: dict, degraded_info: tuple | None, remaining: li
     if degraded_info:
         n_err, n_att, samples = degraded_info
         msg = (
-            f"⚠️ code-review {PROVIDER_TAG} {DATE} DEGRADED: {n_err}/{n_att} projects failed\n"
-            f"Errors: {'; '.join(samples)}\n\n"
+            f"⚠️ Code review {PROVIDER_TAG} {DATE}: ошибки в {n_err} из {n_att} проектов\n"
+            f"Ошибки: {'; '.join(samples)}\n\n"
         ) + msg
     for chunk in _split_telegram(msg):
         config.notify(chunk)
@@ -638,7 +650,7 @@ def _split_telegram(text: str, limit: int = 4000) -> list:
 
 
 def send_telegram_error(message: str) -> None:
-    send_telegram_note(f"🔴 code-review-cron exception {DATE}: {mask_secrets(message)[:500]}")
+    send_telegram_note(f"🔴 Ошибка задачи Code Review {DATE}: {mask_secrets(message)[:500]}")
 
 
 def assess_degraded(summary: list) -> tuple[bool, int, int, list]:
@@ -693,17 +705,42 @@ def budget_gate() -> str | None:
     for window, value in pct.items():
         limit = thresholds[window]
         if value >= limit:
-            return f"{window} quota at {value:.0f}% (limit {limit:.0f}%)"
+            label = "недельная" if window == "weekly" else "месячная"
+            return f"{label} квота использована на {value:.0f}% при пороге {limit:.0f}%"
     print("[budget] " + ", ".join(f"{w} {v:.0f}%<{thresholds[w]:.0f}%"
                                   for w, v in pct.items()), file=sys.stderr)
     return None
 
 
-def send_telegram_note(message: str) -> None:
+def send_telegram_note(message: str) -> bool:
     if not TELEGRAM_ENABLED:
         print(f"[telegram disabled] {message}", file=sys.stderr)
+        return False
+    return config.notify(message)
+
+
+def alert_limit(state: dict, category: str, message: str) -> None:
+    if not TELEGRAM_ENABLED:
         return
-    config.notify(message)
+    alerts = state.setdefault("limit_alerts", [])
+    if category in alerts:
+        return
+    if send_telegram_note(f"⚠️ Code review {PROVIDER_TAG} {DATE}: {message}"):
+        alerts.append(category)
+        runstate.save_run(state_paths.RUN_PATH, state)
+
+
+def alert_start_quota(reason: str) -> None:
+    if not TELEGRAM_ENABLED:
+        return
+    stamp = state_paths.RUN_PATH.with_suffix(".quota-alert")
+    try:
+        if stamp.read_text(encoding="utf-8") == DATE:
+            return
+    except FileNotFoundError:
+        pass
+    if send_telegram_note(f"⚠️ Code review {PROVIDER_TAG} {DATE}: запуск отложен — {reason}."):
+        atomic_write_text(stamp, DATE)
 
 
 def rate_limit_delay(error: crm.RateLimited) -> float:
@@ -714,14 +751,36 @@ def provider_retry_delay() -> float | None:
     spec = crm.state_paths.MODELS[PROVIDER_ALIAS]
     try:
         crm.call_gateway(spec, "ping", "ping")
-    except crm.RateLimited as e:
-        return rate_limit_delay(e)
-    except (crm.RunDeadlinePassed, crm.RequestLimit):
+    except (crm.RateLimited, crm.RunDeadlinePassed, crm.RequestLimit):
         raise
     except Exception as e:
         print(f"[probe] {type(e).__name__}: {e}", file=sys.stderr)
         return RETRY_DELAY_SEC
     return None
+
+
+def pause_on_limit(state: dict, category: str, reason: str, wait: float, *, seen=None, project=None) -> int:
+    state["status"] = "paused"
+    state["paused_until_ts"] = time.time() + wait
+    runstate.save_run(state_paths.RUN_PATH, state)
+    if seen is not None:
+        merge_seen(seen)
+    publish(state, reason=reason)
+    left = len(runstate.remaining_projects(state))
+    retry = datetime.fromtimestamp(state["paused_until_ts"]).astimezone().strftime("%Y-%m-%d %H:%M %z")
+    location = f" на проекте «{project}»" if project else ""
+    next_check = (f"Следующая попытка — {retry}." if state["paused_until_ts"] < state["deadline_ts"]
+                  else "Время прогона истечёт до следующей попытки.")
+    message = f"Ревью приостановлено{location}. {reason}. Проектов в очереди: {left}. {next_check}"
+    print(f"[code-review-cron] {message}", file=sys.stderr)
+    alert_limit(state, category, message)
+    return 0
+
+
+def pause_on_provider_limit(state: dict, error: crm.RateLimited, **kwargs) -> int:
+    category = "gateway budget" if error.budget else "provider rate limit"
+    reason = "Исчерпан бюджет или квота" if error.budget else "Достигнут лимит частоты запросов"
+    return pause_on_limit(state, category, f"{reason} (HTTP {error.code})", rate_limit_delay(error), **kwargs)
 
 
 def boot_ts() -> float | None:
@@ -750,9 +809,8 @@ def pause_on_auth_error(state: dict, name: str, err: str, seen: dict) -> int:
           f"{left} projects left, retry in {RETRY_DELAY_SEC // 60} min", file=sys.stderr)
     if alert:
         send_telegram_note(
-            f"🔑 code-review {PROVIDER_TAG} {DATE}: provider rejected credentials ({err}) "
-            f"at [{name}]. Review paused with {left} projects left. "
-            f"Resume after updating the key.")
+            f"🔑 Code review {PROVIDER_TAG} {DATE}: шлюз отклонил ключ на проекте «{name}» ({err}). "
+            f"Ревью приостановлено. Проектов в очереди: {left}.")
     return 0
 
 
@@ -1006,7 +1064,8 @@ def run_batch(args):
                 time.sleep(wait)
     with ExitStack() as stack:
         try:
-            handle = stack.enter_context(config._state_rmw_lock(state_paths.RUN_PATH, wait=0))
+            lock_options = {"required": True} if config.INTEGRATED else {}
+            handle = stack.enter_context(config._state_rmw_lock(state_paths.RUN_PATH, wait=0, **lock_options))
         except TimeoutError:
             print("batch skipped: active run", file=sys.stderr)
             if session := getattr(current(), "session", None):
@@ -1052,6 +1111,7 @@ def _main(args, waiting=None):
         reason = budget_gate()
         if reason:
             print(f"[code-review-cron] budget: skipped — {reason}", file=sys.stderr)
+            alert_start_quota(reason)
             return 0
         try:
             result = subprocess.run(["schtasks", "/run", "/tn", config.WEEKLY_TASK],
@@ -1089,11 +1149,14 @@ def _main(args, waiting=None):
         if session and plan_queue(state, projects, session) == 0:
             return 0
         if reason := budget_gate():
-            return skip(reason + ", retry batch --resume after reset")
+            return pause_on_limit(state, "subscription quota", reason, RETRY_DELAY_SEC)
         current().deadline = state["deadline_ts"]
         try:
             retry_delay = None if session and session.limit == 1 else provider_retry_delay()
+        except crm.RateLimited as e:
+            return pause_on_provider_limit(state, e)
         except crm.RequestLimit:
+            state["stop_reason"] = "достигнут лимит запросов на запуск"
             return finalize(state, "capped")
         except crm.RunDeadlinePassed:
             return finalize(state, "abandoned")
@@ -1126,9 +1189,7 @@ def _main(args, waiting=None):
             reason = budget_gate()
             if reason:
                 print(f"[code-review-cron] budget: skipped — {reason}", file=sys.stderr)
-                send_telegram_note(
-                    f"⏭ code-review {PROVIDER_TAG} {DATE}: review skipped — {reason}. "
-                    f"One-time override: CODE_REVIEW_FORCE=1")
+                alert_start_quota(reason)
                 return skip(reason + ", retry batch after reset")
         projects = load_review_projects()
         if projects is None:
@@ -1160,6 +1221,7 @@ def _main(args, waiting=None):
     seen = load_seen(state_paths.SEEN_PATH, strict=True)
 
     for name in runstate.remaining_projects(state):
+        state["active_project"] = name
         meta = projects.get(name, {})
         if name in SKIP_NAMES:
             print(f"[{name}] skipped: known not-code", file=sys.stderr)
@@ -1181,6 +1243,10 @@ def _main(args, waiting=None):
         try:
             res = review_project(name, path, seen, state, review_output(meta))
         except (PartBudgetExhausted, crm.RequestLimit) as e:
+            if isinstance(e, PartBudgetExhausted):
+                state["stop_reason"] = f"достигнут лимит частей на запуск ({state_paths.MAX_PARTS})"
+            else:
+                state["stop_reason"] = "достигнут лимит запросов на запуск"
             runstate.save_run(state_paths.RUN_PATH, state)
             merge_seen(seen)
             save_cursor(name, state["projects"].get(name))
@@ -1192,16 +1258,7 @@ def _main(args, waiting=None):
             print(f"[code-review-cron] {e}", file=sys.stderr)
             return finalize(state, "abandoned")
         except crm.RateLimited as e:
-            wait = rate_limit_delay(e)
-            state["status"] = "paused"
-            state["paused_until_ts"] = time.time() + wait
-            runstate.save_run(state_paths.RUN_PATH, state)
-            merge_seen(seen)
-            publish(state, reason="rate limit")
-            left = len(runstate.remaining_projects(state))
-            print(f"[code-review-cron] PAUSED on rate-limit at [{name}]: "
-                  f"{left} projects left, retry in {int(wait)}s", file=sys.stderr)
-            return 0
+            return pause_on_provider_limit(state, e, seen=seen, project=name)
         except FindingsLockTimeout as e:
             state["errors"][name] = f"FindingsLockTimeout: {e}"
             checkpoint(state)
@@ -1225,6 +1282,11 @@ def _main(args, waiting=None):
             if res["error"].startswith("UnansweredPart:"):
                 state["repair"] = True
                 checkpoint(state)
+                reasons = set(state["projects"].get(name, {}).get("unanswered", {}).values())
+                if reasons & {"length", "context_length"}:
+                    alert_limit(state, "model token limit",
+                                f"Достигнут лимит токенов на проекте «{name}». "
+                                "Непроверенные части остались в очереди. При повторе они будут разбиты на меньшие части.")
                 continue
             if is_infra_error(res["error"]):
                 print(f"[{name}] infrastructure failure, project "
@@ -1239,6 +1301,7 @@ def _main(args, waiting=None):
         checkpoint(state)
 
     merge_seen(seen)
+    state.pop("active_project", None)
     left = runstate.remaining_projects(state)
     now = time.time()
     if left and now < state["deadline_ts"] and state.get("infra_pauses", 0) < INFRA_RETRY_WINDOWS:

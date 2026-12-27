@@ -53,7 +53,7 @@ def test_gate_ignores_unknown_usage_windows(monkeypatch):
 
 def test_gate_blocks_on_exhausted_weekly_window(monkeypatch):
     reason = _gate(monkeypatch, 20.0, weekly=95.0)
-    assert reason and "weekly" in reason and "95%" in reason
+    assert reason and "недельная квота" in reason and "95%" in reason
 
 
 def test_gate_allows_when_weekly_below_its_threshold(monkeypatch):
@@ -68,7 +68,7 @@ def test_standalone_budget_reads_only_requested_periods(monkeypatch):
     monkeypatch.setenv("CODE_REVIEW_USED_WEEKLY_PCT", "15")
     monkeypatch.setenv("CODE_REVIEW_USED_MONTHLY_PCT", "86.5")
     monkeypatch.setattr(cr, "MAX_MONTHLY_PCT", 80)
-    assert "monthly" in cr.budget_gate()
+    assert "месячная квота" in cr.budget_gate()
     monkeypatch.setenv("CODE_REVIEW_USED_WEEKLY_PCT", "nan")
     with pytest.raises(ValueError):
         cr.budget_gate()

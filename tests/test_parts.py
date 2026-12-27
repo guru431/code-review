@@ -165,7 +165,7 @@ def test_digest_names_artifact_project_on_its_own_line(monkeypatch):
     state["projects"]["proj"] = {"stats": {**stats, "P2": 1}}
     cr.send_telegram_digest(state, None, [])
     msg = sent[0]
-    assert "P1=2 P2=1 P3=1 new findings" in msg
+    assert "новые находки P1=2 P2=1 P3=1" in msg
     assert "sample: 3 новых (P1=2 P2=0 P3=1), в FINDINGS не пишутся" in msg
 
 

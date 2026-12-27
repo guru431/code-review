@@ -90,7 +90,9 @@ def load_run(path: Path) -> dict | None:
                        for k in ("started_ts", "heartbeat_ts", "deadline_ts", "paused_until_ts"))
                 or not set(state["completed"]).issubset(queue)
                 or len(state["completed"]) != len(set(state["completed"]))
+                or ("active_project" in state and state["active_project"] not in queue)
                 or not isinstance(state.get("repair_baseline", {}), dict)
+                or not labels(state.get("limit_alerts", []))
                 or any(not isinstance(state[k], dict) or set(state[k]).difference(queue)
                        for k in ("errors", "projects", "skipped"))):
             raise ValueError()
@@ -104,7 +106,8 @@ def load_run(path: Path) -> dict | None:
                     or any(not k.isascii() or not k.isdecimal() or not labels(v)
                            for k, v in p.get("planned", {}).items())
                     or not labels(p.get("pending_files", []))
-                    or any(not count(p.get(k, 0)) for k in ("parts_started", "max_chars", "retry_max_chars"))
+                    or any(not count(p.get(k, 0)) for k in
+                           ("parts_started", "max_chars", "retry_max_chars", "resume_from_part"))
                     or not isinstance(p.get("unanswered", {}), dict)
                     or type(p["n_parts"]) is not int or p["n_parts"] < 0
                     or len(done) != len(set(done))
@@ -192,5 +195,10 @@ def mark_part_done(state: dict, name: str, part_n: int, delta: dict, now: float)
 
 
 def remaining_projects(state: dict) -> list[str]:
+    queue = state["queue"]
+    active = state.get("active_project")
+    if active in queue:
+        start = queue.index(active)
+        queue = queue[start:] + queue[:start]
     done = set(state.get("completed", []))
-    return [n for n in state["queue"] if n not in done]
+    return [n for n in queue if n not in done]

@@ -110,14 +110,16 @@ def test_resume_recovers_missed_start_after_quota_reset(tmp_path, monkeypatch):
     st["status"] = "done"
     rs.save_run(cr.RUN_PATH, st)
     notices = []
-    monkeypatch.setattr(cr, "send_telegram_note", notices.append)
+    monkeypatch.setattr(cr, "send_telegram_note", lambda message: notices.append(message) or True)
     gate_calls = []
     monkeypatch.setattr(cr, "budget_gate", lambda: gate_calls.append(1) or "monthly 100%")
 
     assert cr.main(["--resume"]) == 0
     assert gate_calls == [1]
     assert rs.load_run(cr.RUN_PATH) == st
-    assert notices == []
+    assert len(notices) == 1 and "monthly 100%" in notices[0]
+    assert cr.main(["--resume"]) == 0
+    assert len(notices) == 1
 
     monkeypatch.setattr(cr, "budget_gate", lambda: gate_calls.append(1))
     import types
@@ -141,7 +143,7 @@ def test_resume_recovers_missed_start_after_quota_reset(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cr, "review_project", pause)
     assert cr.main([]) == 0
-    assert gate_calls == [1, 1, 1]
+    assert gate_calls == [1, 1, 1, 1]
     assert touched == ["a"]
     back = rs.load_run(cr.RUN_PATH)
     assert back["started_ts"] == now
@@ -171,6 +173,27 @@ def test_resume_picks_up_running_orphaned_by_reboot(tmp_path, monkeypatch):
     monkeypatch.setattr(cr, "provider_retry_delay", lambda: probed.append(1) or 1800)
     assert cr.main(["--resume"]) == 0
     assert probed == [1]
+
+
+def test_resume_after_reboot_checks_interrupted_project_before_earlier_gaps(tmp_path, monkeypatch):
+    state = _state(tmp_path, ["a", "b", "c"], errors={"a": "UnansweredPart: earlier gap"})
+    state.update(status="running", active_project="b", heartbeat_ts=_SAT - 600,
+                 deadline_ts=_SAT + 100_000)
+    rs.save_run(cr.RUN_PATH, state)
+    _no_budget_gate(monkeypatch)
+    monkeypatch.setattr(cr, "boot_ts", lambda: _SAT - 300)
+    monkeypatch.setattr(cr, "provider_retry_delay", lambda: None)
+    calls = []
+
+    def review(name, path, seen, running, output):
+        assert running["active_project"] == name
+        calls.append(name)
+        return {"parts": 1}
+
+    monkeypatch.setattr(cr, "review_project", review)
+    assert cr.main(["--resume"]) == 0
+    assert calls == ["b", "c", "a"]
+    assert "active_project" not in rs.load_run(cr.RUN_PATH)
 
 
 def test_resume_finalizes_past_deadline(tmp_path, monkeypatch):
@@ -293,7 +316,7 @@ def test_main_pauses_on_gateway_401_and_alerts_once(tmp_path, monkeypatch):
     assert st["status"] == "paused" and st["paused_until_ts"] > _SAT
     assert rs.remaining_projects(st) == ["a", "b", "c"]
     assert "a" not in st["errors"]
-    assert len(notes) == 1 and "provider rejected credentials" in notes[0]
+    assert len(notes) == 1 and "шлюз отклонил ключ" in notes[0]
 
     st["paused_until_ts"] = 0.0
     rs.save_run(cr.RUN_PATH, st)
@@ -341,12 +364,45 @@ def test_biweekly_gate_is_bypassed_by_force(tmp_path, monkeypatch):
     assert touched == ["a"]
 
 
-def test_probe_honors_longer_retry_after(monkeypatch):
+def test_probe_honors_longer_retry_after(tmp_path, monkeypatch):
+    st = _state(tmp_path, ["a"])
+    st.update(status="paused", deadline_ts=_SAT + 100_000)
+    rs.save_run(cr.RUN_PATH, st)
+    _no_budget_gate(monkeypatch)
+
     def boom(spec, system, user):
         raise cr.crm.RateLimited(429, 45 * 60, {})
 
     monkeypatch.setattr(cr.crm, "call_gateway", boom)
-    assert cr.provider_retry_delay() == 45 * 60
+    assert cr.main(["--resume"]) == 0
+    assert rs.load_run(cr.RUN_PATH)["paused_until_ts"] == _SAT + 45 * 60
+
+
+def test_gateway_budget_pause_preserves_queue_and_alerts_once(tmp_path, monkeypatch):
+    notes = []
+    _no_budget_gate(monkeypatch)
+    _state(tmp_path, [])
+    monkeypatch.setattr(cr.config, "notify", lambda message: notes.append(message) or True)
+    touched = []
+
+    def blocked(*args):
+        raise cr.crm.RateLimited(422, None, {}, budget=True)
+
+    def review(name, *args):
+        touched.append(name)
+        blocked()
+
+    monkeypatch.setattr(cr, "review_project", review)
+    assert cr.main([]) == 0
+    state = rs.load_run(cr.RUN_PATH)
+    assert state["status"] == "paused"
+    assert state["completed"] == []
+    assert touched == ["a"]
+    assert "HTTP 422" in notes[0] and "Проектов в очереди: 3" in notes[0]
+    monkeypatch.setattr(cr.time, "time", lambda: state["paused_until_ts"])
+    monkeypatch.setattr(cr.crm, "call_gateway", blocked)
+    assert cr.main(["--resume"]) == 0
+    assert len(notes) == 1 and touched == ["a"]
 
 
 def test_probe_returns_no_delay_on_success(monkeypatch):

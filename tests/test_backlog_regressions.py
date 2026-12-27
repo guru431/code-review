@@ -161,8 +161,8 @@ def test_digest_counts_only_successfully_completed_projects(tmp_path, monkeypatc
     sent = []
     monkeypatch.setattr(cr.config, "notify", sent.append)
     cr.send_telegram_digest(state, None, [])
-    assert "across 1 projects" in sent[0]
-    assert "1 failed" in sent[0]
+    assert "проверено проектов: 1" in sent[0]
+    assert "Проектов с ошибками: 1" in sent[0]
 
 
 def test_repair_ignores_proof_references_missing_legacy_fields(tmp_path, monkeypatch):

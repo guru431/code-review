@@ -817,11 +817,33 @@ class RateLimited(RuntimeError):
     (code-review-multi CLI, project-analysis) ведут себя как раньше.
     """
 
-    def __init__(self, code: int, retry_after: float | None, headers: dict):
-        super().__init__(f"HTTP {code} rate-limited")
+    def __init__(self, code: int, retry_after: float | None, headers: dict, *, budget: bool = False):
+        super().__init__(f"HTTP {code}: budget or quota exhausted" if budget else f"HTTP {code} rate-limited")
         self.code = code
         self.retry_after = retry_after
         self.headers = headers
+        self.budget = budget
+
+
+class ContextLimit(RuntimeError):
+    """The provider rejected the size of one request."""
+
+
+def _gateway_error_codes(error: urllib.error.HTTPError) -> set[str]:
+    if error.code not in (400, 403, 422, *RATE_LIMIT_CODES) or error.fp is None:
+        return set()
+    try:
+        payload = json.loads(error.read(8192))
+    except (OSError, ValueError):
+        return set()
+    detail = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(detail, dict):
+        return set()
+    return {str(detail.get(field, "")).lower() for field in ("type", "code")}
+
+
+BUDGET_ERROR_CODES = {"budget_exceeded", "insufficient_quota", "quota_exceeded", "billing_hard_limit_reached"}
+CONTEXT_ERROR_CODES = {"context_length_exceeded", "max_context_length_exceeded"}
 
 
 def _parse_retry_after(headers: dict) -> float | None:
@@ -963,6 +985,11 @@ def call_gateway(spec: dict, system: str, user: str,
             return {"elapsed_s": round(max(0, time.monotonic() - t0), 2), "response": strict_json(raw)}
         except urllib.error.HTTPError as e:
             hdrs = {k.lower(): v for k, v in dict(e.headers or {}).items()}
+            codes = _gateway_error_codes(e)
+            if e.code == 402 or codes & BUDGET_ERROR_CODES:
+                raise RateLimited(e.code, _parse_retry_after(hdrs), hdrs, budget=True) from None
+            if e.code == 413 or codes & CONTEXT_ERROR_CODES:
+                raise ContextLimit(f"HTTP {e.code}: request exceeds the provider's context limit") from None
             if e.code in RATE_LIMIT_CODES:
                 _log_ratelimit(e.code, hdrs)
                 wait = _parse_retry_after(hdrs)
