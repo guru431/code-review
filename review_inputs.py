@@ -5,6 +5,7 @@ import json
 import fnmatch
 import os
 import posixpath
+import re
 import subprocess
 from pathlib import Path, PureWindowsPath
 
@@ -31,6 +32,15 @@ def strict_json(text):
     obj = json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
     json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return obj
+
+
+def unwrap_json_fence(text: str) -> str:
+    """Accept a single Markdown fence around a complete model reply."""
+    if not isinstance(text, str):
+        raise TypeError("Model reply must be text")
+    text = text.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
+    return fence[1].strip() if fence else text
 
 
 def read_projects(path=None, *, optional=False):

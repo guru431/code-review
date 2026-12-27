@@ -8,7 +8,7 @@ import re
 
 from panalysis.prompts import SYSTEM_PROMPT_ANALYSIS, build_analysis_user_message, fenced
 from review_config import INTEGRATED, MODEL
-from review_inputs import strict_json
+from review_inputs import strict_json, unwrap_json_fence
 
 import review_core as crm
 VERIFY_SYSTEM = (
@@ -31,9 +31,7 @@ class IncompleteAnalysis(ValueError):
 
 
 def _load_complete_json(content: str):
-    text = content.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
-    return strict_json(fenced.group(1) if fenced else text)
+    return strict_json(unwrap_json_fence(content))
 
 
 def _complete_response(content: str, finish_reason) -> dict:
@@ -83,9 +81,12 @@ def verification_note(analysis_alias: str = DEFAULT_ALIAS,
 
 def analysis_messages(files, intent, project_label, sunset, project_dir=None, project_name=None):
     user = build_analysis_user_message(files, intent, project_label, sunset)
-    system = SYSTEM_PROMPT_ANALYSIS
+    ctx = current()
+    model_lang = getattr(ctx, "language", "ru" if config.INTEGRATED else "en")
+    language = "Russian" if model_lang == "ru" else "English"
+    system = SYSTEM_PROMPT_ANALYSIS + f"Write the summary, descriptions, suggestions and pain in {language}.\n"
     user += crm.prior_decisions(project_dir, project_name, [source_path(r) for r, _ in files], ideas=True)
-    if getattr(current(), "documents", []) or getattr(current(), "test_files", []):
+    if getattr(ctx, "documents", ()) or getattr(ctx, "test_files", ()):
         system += ("Compare requirements across languages, implementation and available tests. "
                    "Add requirements: [{document, section, quote, file, lines, test, conclusion}]. "
                    "Use matches, differs or insufficient as conclusion. Cite only supplied material.")

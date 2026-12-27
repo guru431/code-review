@@ -11,7 +11,7 @@ from pathlib import Path
 
 import review_config as config
 from review_runtime import current
-from review_inputs import run_git, excluded_by
+from review_inputs import run_git, excluded_by, unwrap_json_fence
 from crutils import (_under_findings_lock, atomic_write_text, cleanup_findings_md, finding_hash,
                      mask_secrets, registry_path, split_findings_blocks)
 from crutils import validate_journal_root, project_root_hash
@@ -446,7 +446,10 @@ def main(command, argv):
         raw = part.get("raw_content")
         reasons = []
         if raw:
-            obj = config.strict_json(raw)
+            try:
+                obj = config.strict_json(unwrap_json_fence(raw))
+            except (TypeError, ValueError, RecursionError):
+                obj = None
             all_rows = obj if isinstance(obj, list) else obj.get("findings") if isinstance(obj, dict) else None
             if not isinstance(all_rows, list):
                 all_rows = []

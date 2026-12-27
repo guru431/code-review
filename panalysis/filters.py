@@ -20,7 +20,8 @@ def apply_antinoise_filter(findings: list[dict], sunset: bool) -> list[dict]:
         if dim == "feature":
             if sunset:
                 continue
-            if not (f.get("pain") or "").strip():
+            pain = f.get("pain")
+            if not isinstance(pain, str) or not pain.strip():
                 continue
             haystack = f"{f.get('description','')} {f.get('suggestion','')}"
             if BLACKLIST.search(haystack):

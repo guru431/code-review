@@ -12,6 +12,8 @@ import review_config as config
 import runstate
 import terminal_ui
 from patterns import autopromote, catalog_build, manage, refresh, signatures, store
+from review import main as review_main
+from workflow import save
 
 batch = importlib.import_module("code-review-cron")
 
@@ -63,6 +65,49 @@ def test_cursor_rejects_lost_reply_and_rechecks_quota(queue, monkeypatch):
     monkeypatch.setattr(batch, "provider_retry_delay", lambda: pytest.fail("quota bypass"))
     assert batch.main(["--resume"]) == 0
     assert runstate.load_run(batch.RUN_PATH)["status"] == "paused"
+
+
+def test_resumed_queue_gets_one_invocation_of_part_budget(queue, monkeypatch):
+    answer = batch.review_part
+
+    def rate_limited(*args):
+        raise batch.crm.RateLimited(429, None, {})
+
+    monkeypatch.setattr(batch, "review_part", rate_limited)
+    assert batch.main([]) == 0
+    paused = runstate.load_run(batch.RUN_PATH)
+    assert paused["status"] == "paused" and paused["parts_started"] == 1
+
+    monkeypatch.setattr(batch, "review_part", answer)
+    monkeypatch.setattr(batch, "provider_retry_delay", lambda: None)
+    monkeypatch.setattr(batch.time, "time", lambda: paused["paused_until_ts"] + 1)
+    assert batch.main(["--resume"]) == 0
+    report = json.loads(batch.LOG_PATH.read_text(encoding="utf-8"))
+    assert report["run_id"] == paused["run_id"]
+    assert len(queue) == report["parts_started"] == 1
+    assert report["coverage"]["status"] == "capped" and not report["coverage"]["complete"]
+
+
+@pytest.mark.parametrize(("raw", "reasons"), [
+    ('{"findings": [', ["invalid_envelope"]),
+    ({"findings": []}, ["invalid_envelope"]),
+    ('```json\n{"findings": []}\n```', []),
+])
+def test_reparse_reports_saved_reply_status(tmp_path, capsys, raw, reasons):
+    run_id = "a" * 32
+    record = {"schema": 1, "id": run_id, "command": "review", "model": "test",
+              "started": "2026-03-10T12:00:00", "status": "partial", "report": "",
+              "complete": False, "projects": {}, "result": {}, "counts": {},
+              "replies": [{"part": 1, "complete": False, "raw_content": raw}]}
+    runs = tmp_path / "runs"
+    save(runs / f"{run_id}.json", record)
+
+    assert review_main(["--home", str(tmp_path), "reparse", run_id]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {"original_complete": False, "findings": [], "recovered": 0,
+                      "rejected": 0, "reasons": reasons}
+    report, = (runs / "reparsed").glob("*.json")
+    assert json.loads(report.read_text(encoding="utf-8")) == result
 
 
 def test_repair_uses_root_identity_and_independent_digest(queue, tmp_path, monkeypatch):

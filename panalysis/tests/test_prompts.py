@@ -1,4 +1,10 @@
+import pytest
+
+import review_config as config
+from panalysis.engine import analysis_messages
 from panalysis.prompts import SYSTEM_PROMPT_ANALYSIS, build_analysis_user_message
+from review import parse_args
+from review_runtime import RuntimeConfig
 
 
 def test_prompt_covers_four_dimensions():
@@ -11,6 +17,23 @@ def test_prompt_has_antinoise_blacklist():
     p = SYSTEM_PROMPT_ANALYSIS.lower()
     assert "tests" in p and "logging" in p
     assert "pain" in p
+
+
+@pytest.mark.parametrize(("integrated", "options", "language"), [
+    (False, ["--lang", "ru"], "Russian"),
+    (False, ["--lang", "en", "--model-lang", "ru"], "Russian"),
+    (True, ["--lang", "ru", "--model-lang", "en"], "English"),
+    (True, [], "Russian"),
+])
+def test_analysis_prompt_uses_model_language(integrated, options, language, monkeypatch):
+    monkeypatch.setattr(config, "INTEGRATED", integrated)
+    if options:
+        runtime = RuntimeConfig.from_env(parse_args([*options, "analyze", "."]))
+        with runtime.activate():
+            system, _ = analysis_messages([], "", "demo", False)
+    else:
+        system, _ = analysis_messages([], "", "demo", False)
+    assert f"Write the summary, descriptions, suggestions and pain in {language}." in system
 
 
 def test_user_message_includes_files_and_intent():

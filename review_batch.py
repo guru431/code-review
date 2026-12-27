@@ -665,7 +665,7 @@ def assess_degraded(summary: list) -> tuple[bool, int, int, list]:
 
 
 class PartBudgetExhausted(Exception):
-    """The batch has used all its parts, including those before a restart."""
+    """This invocation has started its maximum number of parts."""
 
 
 RunDeadlinePassed = crm.RunDeadlinePassed

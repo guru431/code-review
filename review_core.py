@@ -24,7 +24,7 @@ from crutils import (mask_secrets, mask_structure, project_root_hash, split_find
                      _markdown_lines, _closed_disposition)
 
 import review_config as config
-from review_inputs import excluded_by, run_git, read_projects, strict_json
+from review_inputs import excluded_by, run_git, read_projects, strict_json, unwrap_json_fence
 from review_config import (GATEWAY_BASE_URL, MODELS, REGISTRY, WIKI_PROJECTS,
                            load_key)
 
@@ -1170,10 +1170,7 @@ def parse_findings(content: str | None, *, validate_review=False, files=None, se
     """Only a whole, unambiguous reply proves coverage. Salvage rows independently."""
     if not isinstance(content, str) or not content.strip():
         return None
-    text = content.strip()
-    fence = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
-    if fence:
-        text = fence[1].strip()
+    text = unwrap_json_fence(content)
     partial = False
     try:
         data = strict_json(text)

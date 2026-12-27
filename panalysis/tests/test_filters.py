@@ -1,3 +1,5 @@
+import pytest
+
 from panalysis.filters import apply_antinoise_filter
 
 
@@ -8,6 +10,12 @@ def _feat(desc, pain=""):
 def test_drops_feature_without_pain():
     out = apply_antinoise_filter([_feat("добавить кэш", pain="")], sunset=False)
     assert out == []
+
+
+@pytest.mark.parametrize("pain", [1, ["manual work"], {"detail": "manual work"}])
+def test_drops_feature_with_non_text_pain(pain):
+    valid = _feat("Export CSV", pain="Users copy rows one by one")
+    assert apply_antinoise_filter([_feat("Add import", pain=pain), valid], sunset=False) == [valid]
 
 
 def test_keeps_feature_with_pain():
